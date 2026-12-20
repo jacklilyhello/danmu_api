@@ -32,6 +32,13 @@ export class CloudflareHandler extends BaseHandler {
    * @returns {Array} 返回处理后的 envs（直接修改原数组并返回）
    */
   _setEnv(envs, key, value) {
+    // settings 不返回密钥原文。更新普通配置时显式继承现有 Secret。
+    for (const [index, binding] of envs.entries()) {
+      if (binding.type !== 'secret_text' && binding.type !== 'secret_key') continue;
+      if (binding.name === key) throw new Error('请在 Cloudflare 控制台管理 Secret');
+      envs[index] = { type: 'inherit', name: binding.name };
+    }
+
     // 查找已有项的索引
     const idx = envs.findIndex(item => item.name === key);
 
@@ -60,7 +67,7 @@ export class CloudflareHandler extends BaseHandler {
       // 获取所有环境变量
       const envs = await this._getAllEnvs(globals.deployPlatformAccount, globals.deployPlatformProject, globals.deployPlatformToken);
       if (envs === null) {
-        log("error", '[system] [Server] ✗ Failed to set environment variable: envs is null');
+        log("error", '[system] [server] ✗ Failed to set environment variable: envs is null');
         return;
       }
 
@@ -82,7 +89,7 @@ export class CloudflareHandler extends BaseHandler {
 
       return this.updateLocalEnv(key, value);
     } catch (error) {
-      log("error", '[system] [Server] ✗ Failed to set environment variable:', error.message);
+      log("error", '[system] [server] ✗ Failed to set environment variable:', error.message);
     }
   }
 
@@ -102,13 +109,13 @@ export class CloudflareHandler extends BaseHandler {
       await this._getAllEnvs(accountId, projectId, token);
       return true;
     } catch (error) {
-      log("error", '[system] [Server] checkParams failed! accountId, projectId or token is not valid:', error.message);
+      log("error", '[system] [server] checkParams failed! accountId, projectId or token is not valid:', error.message);
       return false;
     }
   }
 
   async deploy() {
-    log("info", '[system] [Server] After modifying the environment variables on the cloudflare platform, it will be automatically deployed.');
+    log("info", '[system] [server] After modifying the environment variables on the cloudflare platform, it will be automatically deployed.');
     return true;
   }
 }

@@ -1,5 +1,39 @@
+import { danAnyFormatCatalog } from '../../utils/dan-any.js';
+
+const PLAYER_FORMATS = new Set(['ddplay.json', 'dplayer.json', 'artplayer.json', 'vod.json', 'animeko.json', 'generic.delimited']);
+const DANUNI_FORMATS = new Set(['danuni.v3.bundle', 'danuni.v2.json', 'danuni.v2.binpb']);
+
+function escapeSelectText(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function buildDanAnyExportOptgroups() {
+  const playerOptions = danAnyFormatCatalog.filter(item => PLAYER_FORMATS.has(item.format));
+  const danuniOptions = danAnyFormatCatalog.filter(item => DANUNI_FORMATS.has(item.format));
+  const platformOptions = danAnyFormatCatalog.filter(
+    item => !PLAYER_FORMATS.has(item.format) && !DANUNI_FORMATS.has(item.format),
+  );
+  const renderGroup = (label, items) => {
+    if (!items.length) return '';
+    const options = items
+      .map(item => `<option value="${escapeSelectText(item.format)}">${escapeSelectText(item.displayName)} (${escapeSelectText(item.format)})</option>`)
+      .join('');
+    return `<optgroup label="${escapeSelectText(label)}">${options}</optgroup>`;
+  };
+  return renderGroup('播放器 / 弹幕库格式', playerOptions)
+    + renderGroup('视频平台格式', platformOptions)
+    + renderGroup('DanUni 标准格式', danuniOptions);
+}
+
+const danAnyExportOptgroupsHtml = buildDanAnyExportOptgroups();
+
 // language=JavaScript
 export const apitestJsContent = /* javascript */ `
+async function parseDanmuApiResponse(response) {
+    const isJson = (response.headers.get('content-type') || '').toLowerCase().includes('json');
+    return { data: await (isJson ? response.json() : response.text()), format: isJson ? 'json' : 'text' };
+}
+
 // API 配置
 const apiConfigs = {
     searchAnime: {
@@ -41,7 +75,7 @@ const apiConfigs = {
         path: '/api/v2/comment/:commentId',
         params: [
             { name: 'commentId', label: '弹幕ID', type: 'text', required: true, placeholder: '示例: 10009' },
-            { name: 'format', label: '格式', type: 'select', required: false, placeholder: '可选: json或xml', options: ['json', 'xml'] },
+            { name: 'format', label: '格式', type: 'select', required: false, placeholder: '可选: json、xml 或 ass', options: ['json', 'xml', 'ass'] },
             { name: 'duration', label: '附带时长', type: 'select', required: false, placeholder: '可选: true或false', options: ['true', 'false'] },
             { name: 'segmentflag', label: '分片标志', type: 'select', required: false, placeholder: '可选: true或false', options: ['true', 'false'] }
         ]
@@ -51,7 +85,7 @@ const apiConfigs = {
         method: 'POST',
         path: '/api/v2/segmentcomment',
         params: [
-            { name: 'format', label: '格式', type: 'select', required: false, placeholder: '可选: json或xml', options: ['json', 'xml'] },
+            { name: 'format', label: '格式', type: 'select', required: false, placeholder: '可选: json、xml 或 ass', options: ['json', 'xml', 'ass'] },
         ],
         hasBody: true,
         bodyType: 'json'
@@ -64,10 +98,13 @@ let danmuTestState = {
     filteredComments: [],
     currentFilter: 'all',
     displayedCount: 0,
-    pageSize: 100,
+    pageSize: 500,
     currentEpisodeId: null,
     currentTitle: '',
     currentDuration: 0,
+    currentCollectionEpisodeCount: 0,
+    currentSourceUrl: '',
+    currentSearchQuery: '',
     currentCallTrace: null,
     currentManualSearchCallTraceBase: null,
     currentManualEpisodeCallTraceBase: null,
@@ -76,7 +113,17 @@ let danmuTestState = {
     nextDanmuFlowRequestId: 0,
     activeDanmuFlowRequestId: 0,
     nextManualBangumiRequestId: 0,
-    activeManualBangumiRequestId: 0
+    activeManualBangumiRequestId: 0,
+    favoriteSearchKeyword: '',
+    favoriteAnimeTitle: '',
+    favoriteKeyword: '',
+    isFavorite: false
+};
+
+let favoriteState = {
+    items: [], loading: false, error: '', loaded: false, searchQuery: '',
+    scheduledRefreshSupported: false, favoriteSupported: false,
+    favoriteSupportMessage: ''
 };
 
 // 初始化接口调试界面
@@ -98,6 +145,7 @@ function initApiTestInterface() {
         manualInput.addEventListener('keypress', function(event) {
             if (event.key === 'Enter') { manualSearchAnime(); }
         });
+        manualInput.addEventListener('input', resetManualFavoriteButton);
     }
 }
 
@@ -353,31 +401,15 @@ function testApi() {
                 throw new Error(\`HTTP error! status: \${response.status}\`);
             }
             
-            // 检查format参数以确定如何处理响应
-            const formatParam = params.format || 'json';
-            
-            if (formatParam.toLowerCase() === 'xml') {
-                // 对于XML格式，返回文本内容
-                return response.text().then(text => ({
-                    data: text,
-                    format: 'xml'
-                }));
-            } else {
-                // 对于JSON格式或其他情况，返回JSON对象
-                return response.json().then(json => ({
-                    data: json,
-                    format: 'json'
-                }));
-            }
+            return parseDanmuApiResponse(response);
         })
         .then(result => {
             // 显示响应结果
             document.getElementById('api-response-container').style.display = 'block';
             
-            if (result.format === 'xml') {
-                // 显示XML响应
+            if (result.format === 'text') {
                 document.getElementById('api-response').textContent = result.data;
-                document.getElementById('api-response').className = 'api-response xml'; // 使用XML专用样式类
+                document.getElementById('api-response').className = 'api-response';
             } else {
                 // 显示JSON响应
                 document.getElementById('api-response').className = 'json-response';
@@ -420,10 +452,11 @@ function switchDanmuTestTab(tab, event) {
     document.querySelectorAll('.danmu-test-tab').forEach(btn => btn.classList.remove('active'));
     document.querySelectorAll('.danmu-test-panel').forEach(el => el.classList.remove('active'));
     event.target.classList.add('active');
-    if (tab === 'auto') {
-        document.getElementById('auto-match-panel').classList.add('active');
-    } else {
-        document.getElementById('manual-match-panel').classList.add('active');
+    const panelId = tab === 'auto' ? 'auto-match-panel' : tab === 'manual' ? 'manual-match-panel' : 'favorite-panel';
+    document.getElementById(panelId).classList.add('active');
+    if (tab === 'favorite') {
+        document.getElementById('danmu-result-area').style.display = 'none';
+        loadFavoriteList();
     }
 }
 
@@ -571,11 +604,56 @@ function showDanmuView(showIds, hideIds) {
 
 // 生成返回按钮HTML
 function backBtnHtml(text, onclick) {
-    return '<button class="btn btn-back" onclick="' + onclick + '">&larr; ' + escapeHtml(text) + '</button>';
+    return '<button class="btn btn-back" onclick="' + onclick + '">' + uiIcon('chevron-left') + ' ' + escapeHtml(text) + '</button>';
 }
 
 function inlineJsString(value) {
     return escapeHtml(JSON.stringify(String(value || '')));
+}
+
+function getDanmuSourceUrl(value) {
+    const sourceUrl = String(value || '').trim();
+    if (!sourceUrl) return '';
+    try {
+        const parsedUrl = new URL(sourceUrl);
+        return parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:' ? sourceUrl : '';
+    } catch (error) {
+        return '';
+    }
+}
+
+function renderDanmuSourceUrl() {
+    const sourceUrl = getDanmuSourceUrl(danmuTestState.currentSourceUrl);
+    if (!sourceUrl) return '';
+    const escapedUrl = escapeHtml(sourceUrl);
+    return '<div class="danmu-source-url">' +
+        '<span class="danmu-source-url-label">来源地址</span>' +
+        '<span class="danmu-source-url-value" title="' + escapedUrl + '">' + escapedUrl + '</span>' +
+        '<div class="danmu-source-url-actions">' +
+            '<button type="button" class="btn btn-sm btn-primary" onclick="copyDanmuSourceUrl(this)">复制</button>' +
+            '<a class="btn btn-sm btn-success" href="' + escapedUrl + '" target="_blank" rel="noopener noreferrer">打开</a>' +
+        '</div>' +
+    '</div>';
+}
+
+function copyDanmuSourceUrl(button) {
+    const sourceUrl = getDanmuSourceUrl(danmuTestState.currentSourceUrl);
+    if (!sourceUrl) return;
+
+    const done = function() {
+        const originalText = button.textContent;
+        button.textContent = '已复制';
+        setTimeout(function() { button.textContent = originalText; }, 1500);
+        addLog('来源地址已复制', 'success');
+    };
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(sourceUrl).then(done).catch(function() {
+            fallbackCopy(sourceUrl, done);
+        });
+    } else {
+        fallbackCopy(sourceUrl, done);
+    }
 }
 
 function createDanmuCallTrace(mode, inputText) {
@@ -723,6 +801,375 @@ function setDanmuFlowButtonLoading(btn, requestId, loading) {
 // =====================
 // 自动匹配测试
 // =====================
+function resetManualFavoriteButton() {
+    danmuTestState.favoriteSearchKeyword = '';
+    danmuTestState.favoriteAnimeTitle = '';
+    danmuTestState.favoriteKeyword = '';
+    danmuTestState.isFavorite = false;
+    const button = document.getElementById('manual-favorite-btn');
+    if (!button) return;
+    button.classList.remove('btn-danger');
+    button.classList.add('btn-success');
+    button.disabled = true;
+    button.textContent = '收藏';
+    button.title = favoriteState.favoriteSupported
+        ? '请先完成手动搜索'
+        : (favoriteState.favoriteSupportMessage || '当前部署未配置 Redis，收藏功能不可用');
+}
+
+function renderManualFavoriteButton() {
+    const button = document.getElementById('manual-favorite-btn');
+    if (!button || !danmuTestState.favoriteSearchKeyword) return;
+    const title = danmuTestState.favoriteAnimeTitle || danmuTestState.favoriteSearchKeyword;
+    if (!favoriteState.favoriteSupported) {
+        button.disabled = true;
+        button.classList.remove('btn-danger');
+        button.classList.add('btn-success');
+        button.textContent = '收藏（需 Redis）';
+        button.title = favoriteState.favoriteSupportMessage || '当前云部署未配置 Redis，收藏功能不可用';
+        return;
+    }
+    button.disabled = false;
+    button.classList.toggle('btn-success', !danmuTestState.isFavorite);
+    button.classList.toggle('btn-danger', danmuTestState.isFavorite);
+    button.textContent = (danmuTestState.isFavorite ? '取消收藏 · ' : '收藏 · ') + title;
+    button.title = danmuTestState.isFavorite ? '取消收藏「' + title + '」' : '收藏「' + title + '」';
+}
+
+function setManualFavoriteButton(keyword) {
+    const animeTitle = keyword;
+    const normalizedKeyword = String(keyword || '').trim().toLocaleLowerCase();
+    const normalizedTitle = String(animeTitle || '').trim().toLocaleLowerCase();
+    const favorite = favoriteState.items.find(item => {
+        const favoriteKeyword = String(item.keyword || '').trim().toLocaleLowerCase();
+        const favoriteTitle = String(item.animeTitle || '').trim().toLocaleLowerCase();
+        return favoriteKeyword === normalizedKeyword || favoriteTitle === normalizedTitle ||
+            (favoriteKeyword.length >= 2 && normalizedKeyword.includes(favoriteKeyword)) ||
+            (normalizedKeyword.length >= 2 && favoriteKeyword.includes(normalizedKeyword));
+    });
+
+    danmuTestState.favoriteSearchKeyword = keyword;
+    danmuTestState.favoriteAnimeTitle = animeTitle;
+    danmuTestState.favoriteKeyword = favorite?.keyword || '';
+    danmuTestState.isFavorite = !!favorite;
+
+    const button = document.getElementById('manual-favorite-btn');
+    if (!button) return;
+    renderManualFavoriteButton();
+}
+
+async function favoriteManualSearch() {
+    const button = document.getElementById('manual-favorite-btn');
+    const inputKeyword = document.getElementById('manual-search-keyword')?.value.trim() || '';
+    if (!button || !inputKeyword) {
+        resetManualFavoriteButton();
+        return;
+    }
+    if (!favoriteState.favoriteSupported) {
+        customAlert(favoriteState.favoriteSupportMessage || '当前云部署未配置 Redis，收藏功能不可用');
+        return;
+    }
+    if (inputKeyword !== danmuTestState.favoriteSearchKeyword) {
+        resetManualFavoriteButton();
+        return;
+    }
+    const keyword = danmuTestState.favoriteSearchKeyword;
+    const removing = danmuTestState.isFavorite;
+
+    setBtnLoading(button, true);
+    try {
+        const response = await fetch(buildApiUrl(removing ? '/api/v2/favorite/remove' : '/api/v2/favorite/add'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ keyword: removing ? danmuTestState.favoriteKeyword || keyword : keyword })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.message || (removing ? '取消收藏失败' : '收藏失败'));
+
+        if (removing) {
+            const removedKeyword = danmuTestState.favoriteKeyword || keyword;
+            favoriteState.items = favoriteState.items.filter(item => item.keyword !== removedKeyword);
+            danmuTestState.isFavorite = false;
+            danmuTestState.favoriteKeyword = '';
+        } else {
+            danmuTestState.isFavorite = true;
+            danmuTestState.favoriteKeyword = data.keyword || keyword;
+        }
+        addLog(data.message || (removing ? '已取消收藏' : '收藏成功'), 'success');
+        await loadFavoriteList(false);
+    } catch (error) {
+        customAlert((removing ? '取消收藏失败: ' : '收藏失败: ') + error.message);
+        addLog((removing ? '取消收藏失败: ' : '收藏失败: ') + error.message, 'error');
+    } finally {
+        setBtnLoading(button, false);
+        renderManualFavoriteButton();
+    }
+}
+
+function formatFavoriteTime(timestamp) {
+    if (!timestamp) return '未知时间';
+    const date = new Date(timestamp);
+    return Number.isNaN(date.getTime()) ? '未知时间' : date.toLocaleString();
+}
+
+function formatFavoriteSchedule(schedule) {
+    if (!schedule) return '';
+    const frequency = schedule.frequency === 'weekly' ? '每周' : '每天';
+    const weekdayNames = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    const weekday = schedule.frequency === 'weekly' ? (weekdayNames[Number(schedule.weekday)] || '') : '';
+    const time = schedule.time || '--:--';
+    return frequency + (weekday ? ' ' + weekday : '') + ' ' + time;
+}
+
+function formatFavoriteNextRun(timestamp) {
+    if (!timestamp) return '';
+    const date = new Date(timestamp);
+    if (Number.isNaN(date.getTime())) return '';
+    return date.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' });
+}
+
+function formatFavoriteLastStatus(schedule) {
+    if (!schedule) return '';
+    if (schedule.lastStatus === 'failed') return '上次失败' + (schedule.lastError ? '：' + schedule.lastError : '');
+    if (schedule.lastStatus === 'success') return '上次成功';
+    return '';
+}
+
+function normalizeFavoriteTime(value) {
+    const cleaned = String(value || '').trim();
+    if (!cleaned) return '';
+    const match = /^(\\d{1,2}):(\\d{2})(?::\\d{2})?$/.exec(cleaned);
+    if (!match) return '';
+    const hour = Number(match[1]);
+    const minute = Number(match[2]);
+    if (hour > 23 || minute > 59) return '';
+    return String(hour).padStart(2, '0') + ':' + match[2];
+}
+
+function renderFavoriteItem(item) {
+    const imageUrl = escapeHtml(item.imageUrl || '');
+    const keyword = escapeHtml(item.keyword || '');
+    const title = escapeHtml(item.animeTitle || item.keyword || '未命名剧集');
+    const source = escapeHtml(item.source || '未知来源');
+    const episodeText = Number(item.episodeCount) > 0 ? item.episodeCount + ' 集' : '集数未知';
+    const schedule = item.refreshSchedule;
+    const scheduleText = schedule ? formatFavoriteSchedule(schedule) : '定时刷新';
+    const scheduleTitle = favoriteState.scheduledRefreshSupported ? '设置定时刷新' : '定时刷新仅支持 Node/Docker 部署';
+    const scheduleDisabled = favoriteState.scheduledRefreshSupported ? '' : ' disabled';
+    const lastStatusText = formatFavoriteLastStatus(schedule);
+    const scheduleMeta = schedule
+        ? '定时刷新：' + escapeHtml(formatFavoriteSchedule(schedule)) + (schedule.nextRunAt ? ' · 下次 ' + escapeHtml(formatFavoriteNextRun(schedule.nextRunAt)) : '') + (lastStatusText ? ' · ' + escapeHtml(lastStatusText) : '')
+        : '定时刷新：未设置';
+    return \`
+        <div class="env-item favorite-item">
+            <div class="env-info favorite-info-row">
+                \${imageUrl ? '<img class="favorite-cover" src="' + imageUrl + '" alt="" loading="lazy" onerror="applyAnimeCoverFallback(this)">' : ''}
+                <div class="favorite-copy">
+                    <strong>\${title}</strong>
+                    <div class="favorite-meta">来源：\${source} · \${episodeText} · \${item.resultsCount || 0} 个搜索结果</div>
+                    <div class="favorite-meta">收藏时间：\${escapeHtml(formatFavoriteTime(item.timestamp))}</div>
+                    <div class="favorite-meta">最近刷新时间：\${escapeHtml(formatFavoriteTime(item.lastRefreshAt || item.timestamp))}</div>
+                    <div class="favorite-meta">\${scheduleMeta}</div>
+                </div>
+            </div>
+            <div class="env-actions">
+                <button class="btn \${schedule ? 'btn-success' : 'btn-primary'} favorite-schedule-btn" data-keyword="\${keyword}" onclick="openFavoriteScheduleModal(this.dataset.keyword)" title="\${scheduleTitle}"\${scheduleDisabled}>\${escapeHtml(scheduleText)}</button>
+                <button class="btn btn-primary" data-keyword="\${keyword}" onclick="refreshFavoriteItem(this.dataset.keyword, this)">刷新</button>
+                <button class="btn btn-danger" data-keyword="\${keyword}" data-title="\${title}" onclick="removeFavoriteItem(this.dataset.keyword, this.dataset.title, this)">删除</button>
+            </div>
+        </div>
+    \`;
+}
+
+function renderFavoriteListView() {
+    const list = document.getElementById('favorite-list');
+    const status = document.getElementById('favorite-list-status');
+    if (!list) return;
+
+    if (favoriteState.loading && !favoriteState.loaded) {
+        if (status) status.textContent = '收藏 · 正在加载';
+        list.innerHTML = '<p class="text-gray padding-20 text-center">正在加载收藏...</p>';
+        return;
+    }
+    if (favoriteState.error) {
+        if (status) status.textContent = '收藏 · 加载失败';
+        list.innerHTML = \`<div class="preview-empty"><strong>收藏加载失败</strong><span>\${escapeHtml(favoriteState.error)}</span></div>\`;
+        return;
+    }
+
+    if (!favoriteState.favoriteSupported) {
+        if (status) status.textContent = '收藏不可用 · 未配置 Redis';
+        list.innerHTML = '<div class="preview-empty"><strong>当前部署未启用收藏</strong><span>' +
+            escapeHtml(favoriteState.favoriteSupportMessage || '云平台请配置 UPSTASH_REDIS_REST_URL 和 UPSTASH_REDIS_REST_TOKEN 后重新部署') +
+            '</span></div>';
+        return;
+    }
+
+    const normalizedQuery = favoriteState.searchQuery.toLocaleLowerCase();
+    const items = normalizedQuery
+        ? favoriteState.items.filter(item => [item.keyword, item.animeTitle, item.source].join(' ').toLocaleLowerCase().includes(normalizedQuery))
+        : favoriteState.items;
+    if (status) status.textContent = '收藏 · ' + items.length + ' 项';
+    list.innerHTML = items.length
+        ? items.map(renderFavoriteItem).join('')
+        : '<div class="preview-empty"><strong>暂无收藏</strong><span>请先在手动匹配测试中添加收藏</span></div>';
+}
+
+function handleFavoriteSearch(event) {
+    favoriteState.searchQuery = event.target.value.trim();
+    renderFavoriteListView();
+}
+
+async function loadFavoriteList(shouldRender = true) {
+    favoriteState.loading = true;
+    favoriteState.error = '';
+    if (shouldRender) renderFavoriteListView();
+    try {
+        const response = await fetch(buildApiUrl('/api/v2/favorite/list'));
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.message || 'HTTP ' + response.status);
+        favoriteState.items = Array.isArray(data.favorites) ? data.favorites : [];
+        // serverless 平台只有在 Redis 可用时才能跨冷启动持久化收藏。
+        // 兼容旧版本接口：缺少字段时按 Node 平台推断，避免误禁用本地部署。
+        favoriteState.favoriteSupported = data.favoriteSupported === true
+            || (data.favoriteSupported === undefined && data.scheduledRefreshSupported === true);
+        favoriteState.favoriteSupportMessage = String(data.favoriteSupportMessage || '');
+        favoriteState.scheduledRefreshSupported = data.scheduledRefreshSupported === true;
+        favoriteState.loaded = true;
+    } catch (error) {
+        favoriteState.error = error.message;
+        addLog('收藏列表加载失败: ' + error.message, 'error');
+    } finally {
+        favoriteState.loading = false;
+        if (shouldRender) renderFavoriteListView();
+    }
+}
+
+function toggleFavoriteScheduleWeekday() {
+    const frequency = document.getElementById('favorite-schedule-frequency');
+    const group = document.getElementById('favorite-schedule-weekday-group');
+    if (group && frequency) group.style.display = frequency.value === 'weekly' ? '' : 'none';
+}
+
+function openFavoriteScheduleModal(keyword) {
+    if (!favoriteState.scheduledRefreshSupported) {
+        customAlert('定时刷新仅支持 Node/Docker 部署');
+        return;
+    }
+    const item = favoriteState.items.find(entry => entry.keyword === keyword);
+    const schedule = item?.refreshSchedule;
+    document.getElementById('favorite-schedule-keyword').value = keyword;
+    document.getElementById('favorite-schedule-frequency').value = schedule?.frequency || 'daily';
+    document.getElementById('favorite-schedule-weekday').value = String(schedule?.weekday || 1);
+    toggleFavoriteScheduleWeekday();
+    document.getElementById('favorite-schedule-modal').classList.add('active');
+    lockPageScroll();
+    // 弹窗显示后再填充时间，避免部分浏览器在隐藏状态下丢弃 time 输入框的值
+    document.getElementById('favorite-schedule-time').value = schedule?.time || '03:00';
+}
+
+function closeFavoriteScheduleModal() {
+    const modal = document.getElementById('favorite-schedule-modal');
+    if (modal) modal.classList.remove('active');
+    unlockPageScroll();
+}
+
+async function saveFavoriteSchedule() {
+    const keyword = document.getElementById('favorite-schedule-keyword').value;
+    const frequency = document.getElementById('favorite-schedule-frequency').value;
+    const time = normalizeFavoriteTime(document.getElementById('favorite-schedule-time').value);
+    const weekday = Number(document.getElementById('favorite-schedule-weekday').value);
+    if (!keyword || !time) {
+        customAlert('请选择有效的刷新时间');
+        return;
+    }
+    try {
+        const response = await fetch(buildApiUrl('/api/v2/favorite/schedule'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ keyword, schedule: { frequency, time, ...(frequency === 'weekly' ? { weekday } : {}) } })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.message || '设置失败');
+        closeFavoriteScheduleModal();
+        addLog(data.message || '定时刷新设置成功', 'success');
+        await loadFavoriteList();
+    } catch (error) {
+        customAlert('设置定时刷新失败: ' + error.message);
+        addLog('设置定时刷新失败: ' + error.message, 'error');
+    }
+}
+
+async function disableFavoriteSchedule() {
+    const keyword = document.getElementById('favorite-schedule-keyword').value;
+    if (!keyword) return;
+    const confirmed = await customConfirm('确定关闭该剧集的定时刷新吗？');
+    if (!confirmed) return;
+    try {
+        const response = await fetch(buildApiUrl('/api/v2/favorite/schedule'), {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ keyword, schedule: null })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.message || '关闭失败');
+        closeFavoriteScheduleModal();
+        addLog(data.message || '已关闭定时刷新', 'success');
+        await loadFavoriteList();
+    } catch (error) {
+        customAlert('关闭定时刷新失败: ' + error.message);
+        addLog('关闭定时刷新失败: ' + error.message, 'error');
+    }
+}
+
+async function refreshFavoriteItem(keyword, button) {
+    const item = favoriteState.items.find(entry => entry.keyword === keyword);
+    const title = item?.animeTitle || item?.keyword || '未命名剧集';
+    const confirmed = await customConfirm('确定刷新收藏「' + title + '」吗？');
+    if (!confirmed) return;
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = '刷新中...';
+    try {
+        const response = await fetch(buildApiUrl('/api/v2/favorite/refresh'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ keyword })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.message || '刷新失败');
+        addLog(data.message || '收藏刷新成功', 'success');
+        await loadFavoriteList();
+    } catch (error) {
+        button.disabled = false;
+        button.textContent = originalText;
+        customAlert('刷新收藏失败: ' + error.message);
+        addLog('刷新收藏失败: ' + error.message, 'error');
+    }
+}
+
+async function removeFavoriteItem(keyword, title, button) {
+    const confirmed = await customConfirm('确定删除收藏「' + title + '」吗？');
+    if (!confirmed) return;
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = '删除中...';
+    try {
+        const response = await fetch(buildApiUrl('/api/v2/favorite/remove'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ keyword })
+        });
+        const data = await response.json();
+        if (!response.ok || !data.success) throw new Error(data.message || '删除失败');
+        addLog(data.message || '收藏已删除', 'success');
+        await loadFavoriteList();
+    } catch (error) {
+        button.disabled = false;
+        button.textContent = originalText;
+        customAlert('删除收藏失败: ' + error.message);
+        addLog('删除收藏失败: ' + error.message, 'error');
+    }
+}
+
 async function autoMatchTest() {
     const fileName = document.getElementById('auto-match-filename').value.trim();
     if (!fileName) { customAlert('请输入文件名'); return; }
@@ -761,7 +1208,9 @@ async function autoMatchTest() {
             });
             addLog('自动匹配命中: ' + title + ' (共' + data.matches.length + '个结果，取第1个)', 'success');
             setDanmuFlowButtonLoading(btn, flowRequestId, false);
-            fetchDanmuForTest(best.episodeId, title, 'auto', trace);
+            const collectionMatch = String(best.episodeTitle || '').match(/(?:全集|合集).*?共\\s*(\\d+)\\s*集/);
+            const collectionEpisodeCount = collectionMatch ? Number(collectionMatch[1]) : 0;
+            fetchDanmuForTest(best.episodeId, title, 'auto', trace, best.url, collectionEpisodeCount);
             return;
         } else {
             finishDanmuCallEmpty(trace, matchStartedAt, {
@@ -795,9 +1244,14 @@ async function autoMatchTest() {
 // =====================
 async function manualSearchAnime() {
     const keyword = document.getElementById('manual-search-keyword').value.trim();
-    if (!keyword) { customAlert('请输入搜索关键字'); return; }
+    if (!keyword) {
+        resetManualFavoriteButton();
+        customAlert('请输入搜索关键字');
+        return;
+    }
 
     const flowRequestId = startDanmuFlowRequest();
+    resetManualFavoriteButton();
     const btn = document.getElementById('manual-search-btn');
     setDanmuFlowButtonLoading(btn, flowRequestId, true);
     document.getElementById('manual-anime-list').style.display = 'none';
@@ -829,6 +1283,9 @@ async function manualSearchAnime() {
             });
             danmuTestState.currentManualSearchCallTraceBase = cloneDanmuCallTrace(trace);
             displayManualAnimeList(data.animes);
+            await loadFavoriteList(false);
+            if (!isCurrentDanmuFlowRequest(flowRequestId)) return;
+            setManualFavoriteButton(keyword);
             addLog('搜索到 ' + data.animes.length + ' 个动漫', 'success');
         } else {
             finishDanmuCallEmpty(trace, searchStartedAt, {
@@ -865,7 +1322,7 @@ function displayManualAnimeList(animes) {
         if (!Number.isFinite(animeId)) return;
         const img = escapeHtml(anime.imageUrl || 'https://placehold.co/150x200?text=No+Image');
         html += '<div class="anime-item" onclick="manualGetBangumi(' + animeId + ')">';
-        html += '<img src="' + img + '" alt="' + escapeHtml(anime.animeTitle) + '" referrerpolicy="no-referrer" class="anime-item-img">';
+        html += '<img src="' + img + '" alt="' + escapeHtml(anime.animeTitle) + '" referrerpolicy="no-referrer" class="anime-item-img" onerror="applyAnimeCoverFallback(this)">';
         html += '<h4 class="anime-title">' + escapeHtml(anime.animeTitle) + ' - 共' + (anime.episodeCount || '?') + '集</h4>';
         html += '</div>';
     });
@@ -903,8 +1360,12 @@ async function manualGetBangumi(animeId) {
                 result: '获取到 ' + episodes.length + ' 个剧集'
             });
             danmuTestState.currentManualEpisodeCallTraceBase = cloneDanmuCallTrace(requestTrace);
-            displayManualEpisodeList(data.bangumi.animeTitle, episodes);
-            addLog('获取到 ' + episodes.length + ' 个剧集', 'success');
+            const declaredEpisodeCount = Math.max(
+                episodes.length,
+                Number(data.bangumi.seasons && data.bangumi.seasons[0] && data.bangumi.seasons[0].episodeCount) || 0
+            );
+            displayManualEpisodeList(data.bangumi.animeTitle, episodes, declaredEpisodeCount);
+            addLog('获取到 ' + episodes.length + ' 个入口，实际共 ' + declaredEpisodeCount + ' 集', 'success');
         } else {
             finishDanmuCallEmpty(requestTrace, bangumiStartedAt, {
                 name: '番剧详情',
@@ -932,31 +1393,41 @@ async function manualGetBangumi(animeId) {
     }
 }
 
-function displayManualEpisodeList(animeTitle, episodes) {
+function displayManualEpisodeList(animeTitle, episodes, declaredEpisodeCount) {
     const container = document.getElementById('manual-episode-list');
+    const totalEpisodeCount = Math.max(episodes.length, Number(declaredEpisodeCount) || 0);
+    const isCollection = episodes.length === 1 && totalEpisodeCount > 1 && /全集|合集/.test(String(episodes[0].episodeTitle || ''));
     let html = backBtnHtml('返回搜索结果', 'backToManualSearch()');
     html += '<h3 class="danmu-section-title danmu-section-title-spaced">剧集列表</h3>';
     html += '<h4 class="text-yellow-gold">' + escapeHtml(animeTitle) + '</h4>';
-    
-    // 添加跳转到指定集数的功能
-    html += \`
-    <div class="jump-to-episode">
-        <span>跳转到第</span>
-        <input type="number" id="jump-episode-input" class="jump-episode-input" placeholder="输入集数" min="1">
-        <span>集</span>
-        <button class="btn btn-primary btn-sm jump-episode-btn" onclick="jumpToEpisode()">跳转</button>
-        <span class="jump-episode-total">共\${episodes.length}集</span>
-    </div>\`;
-    
+
+    if (isCollection) {
+        html += '<div class="jump-to-episode"><strong>红果合集：共 ' + totalEpisodeCount + ' 集</strong>' +
+            '<span>获取时会请求整套弹幕，请确认集数无误后再继续。</span></div>';
+    } else {
+        html += \`
+        <div class="jump-to-episode">
+            <span>跳转到第</span>
+            <input type="number" id="jump-episode-input" class="jump-episode-input" placeholder="输入集数" min="1">
+            <span>集</span>
+            <button class="btn btn-primary btn-sm jump-episode-btn" onclick="jumpToEpisode()">跳转</button>
+            <span class="jump-episode-total">共\${totalEpisodeCount}集</span>
+        </div>\`;
+    }
+
     html += '<div class="episode-list-container">';
     episodes.forEach(ep => {
         const episodeId = Number.parseInt(ep.episodeId, 10);
         const episodeNumber = Number.parseInt(ep.episodeNumber, 10);
         if (!Number.isFinite(episodeId) || !Number.isFinite(episodeNumber)) return;
-        const title = String(animeTitle || '') + ' 第' + episodeNumber + '集';
+        const collectionEpisodeCount = isCollection ? totalEpisodeCount : 0;
+        const title = collectionEpisodeCount > 0
+            ? String(animeTitle || '') + ' 全集（共' + collectionEpisodeCount + '集）'
+            : String(animeTitle || '') + ' 第' + episodeNumber + '集';
         html += '<div class="episode-item" id="episode-item-' + episodeNumber + '">';
-        html += '<div class="episode-item-content"><strong>第' + episodeNumber + '集</strong> - ' + escapeHtml(ep.episodeTitle || '无标题') + '</div>';
-        html += '<button class="btn btn-success btn-sm" onclick="fetchDanmuForTest(' + episodeId + ', ' + inlineJsString(title) + ', \\'manual\\')">获取弹幕</button>';
+        html += '<div class="episode-item-content"><strong>' + (collectionEpisodeCount > 0 ? '全集' : '第' + episodeNumber + '集') + '</strong> - ' + escapeHtml(ep.episodeTitle || '无标题') + '</div>';
+        html += '<button class="btn btn-success btn-sm" onclick="fetchDanmuForTest(' + episodeId + ', ' + inlineJsString(title) + ', \\'manual\\', null, ' + inlineJsString(ep.url) + ', ' + collectionEpisodeCount + ')">' +
+            (collectionEpisodeCount > 0 ? '获取全集弹幕（' + collectionEpisodeCount + '集）' : '获取弹幕') + '</button>';
         html += '</div>';
     });
     html += '</div>';
@@ -1007,7 +1478,83 @@ function isCurrentDanmuRequest(requestId) {
 // =====================
 // 获取弹幕并展示结果
 // =====================
-async function fetchDanmuForTest(episodeId, title, source, traceBase) {
+async function fetchHongguoCollectionDanmu(episodeId, resultArea, requestId) {
+    const segmentListUrl = '/api/v2/comment/' + episodeId + '?format=json&segmentflag=true';
+    const segmentListResponse = await fetch(buildApiUrl(segmentListUrl));
+    if (!segmentListResponse.ok) throw new Error('获取合集分片失败: HTTP ' + segmentListResponse.status);
+    const segmentPayload = await segmentListResponse.json();
+    const segmentData = segmentPayload && segmentPayload.comments;
+    const segments = segmentData && Array.isArray(segmentData.segmentList) ? segmentData.segmentList : [];
+    if (segments.length === 0) throw new Error('合集没有可下载的弹幕分片');
+
+    const groupedComments = new Array(segments.length);
+    let nextIndex = 0;
+    let completed = 0;
+    let firstError = null;
+    const workerCount = Math.min(4, segments.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIndex < segments.length) {
+            const index = nextIndex++;
+            let error = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const response = await fetch(buildApiUrl('/api/v2/segmentcomment?format=json'), {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(segments[index])
+                    });
+                    if (!response.ok) throw new Error('HTTP ' + response.status);
+                    const data = await response.json();
+                    groupedComments[index] = Array.isArray(data.comments) ? data.comments : [];
+                    error = null;
+                    break;
+                } catch (e) {
+                    error = e;
+                }
+            }
+            if (error && !firstError) firstError = new Error('第 ' + (index + 1) + '/' + segments.length + ' 个分片下载失败: ' + error.message);
+            completed++;
+            if (isCurrentDanmuRequest(requestId)) {
+                const loadingText = resultArea.querySelector('.loading-text');
+                if (loadingText) loadingText.textContent = '正在分片下载合集弹幕... ' + completed + '/' + segments.length;
+            }
+        }
+    });
+    await Promise.all(workers);
+    if (firstError) throw firstError;
+
+    const comments = [];
+    const seen = new Set();
+    groupedComments.flat().forEach(comment => {
+        const key = String(comment.p || '') + '\\u0000' + String(comment.m || '');
+        if (seen.has(key)) return;
+        seen.add(key);
+        comments.push(comment);
+    });
+    comments.sort((left, right) => {
+        const leftTime = Number(left.t !== undefined ? left.t : String(left.p || '').split(',')[0]) || 0;
+        const rightTime = Number(right.t !== undefined ? right.t : String(right.p || '').split(',')[0]) || 0;
+        return leftTime - rightTime;
+    });
+    return {
+        errorCode: 0,
+        success: true,
+        errorMessage: '',
+        count: comments.length,
+        comments,
+        videoDuration: Number(segmentData.duration) || 0
+    };
+}
+
+async function fetchDanmuForTest(episodeId, title, source, traceBase, sourceUrl, collectionEpisodeCount) {
+    const normalizedCollectionCount = Math.max(0, Number(collectionEpisodeCount) || 0);
+    if (normalizedCollectionCount > 1) {
+        const confirmed = await customConfirm(
+            '这是红果合集，共 ' + normalizedCollectionCount + ' 集。\\n\\n获取时会下载整套弹幕，耗时和上游请求量都明显高于单集。请确认集数无误后再继续。',
+            '确认下载红果合集'
+        );
+        if (!confirmed) return;
+    }
     addLog('获取弹幕: ' + episodeId + ' (' + title + ')', 'info');
     const requestId = ++danmuTestState.nextDanmuRequestId;
     danmuTestState.activeDanmuRequestId = requestId;
@@ -1025,6 +1572,9 @@ async function fetchDanmuForTest(episodeId, title, source, traceBase) {
     danmuTestState.currentEpisodeId = episodeId;
     danmuTestState.currentTitle = title;
     danmuTestState.currentDuration = 0;
+    danmuTestState.currentCollectionEpisodeCount = normalizedCollectionCount;
+    danmuTestState.currentSourceUrl = getDanmuSourceUrl(sourceUrl);
+    danmuTestState.currentSearchQuery = '';
 
     // 隐藏上级面板
     if (source === 'manual') {
@@ -1041,11 +1591,15 @@ async function fetchDanmuForTest(episodeId, title, source, traceBase) {
     const startTime = performance.now();
     try {
         const commentUrl = '/api/v2/comment/' + episodeId + '?format=json&duration=true';
-        const data = await fetch(buildApiUrl(commentUrl))
-            .then(resp => {
+        const data = normalizedCollectionCount > 1
+            ? await fetchHongguoCollectionDanmu(episodeId, resultArea, requestId)
+            : await fetch(buildApiUrl(commentUrl)).then(resp => {
                 if (!resp.ok) throw new Error('HTTP ' + resp.status);
                 return resp.json();
             });
+        const requestParams = normalizedCollectionCount > 1
+            ? 'episodeId: ' + episodeId + '，红果合集分片下载，共' + normalizedCollectionCount + '集'
+            : 'episodeId: ' + episodeId + '，format=json，duration=true';
         if (!isCurrentDanmuRequest(requestId)) return;
         const elapsed = ((performance.now() - startTime) / 1000).toFixed(2);
         const durationSeconds = Number((data && data.videoDuration) || 0);
@@ -1055,7 +1609,7 @@ async function fetchDanmuForTest(episodeId, title, source, traceBase) {
                 name: '弹幕',
                 method: 'GET',
                 url: commentUrl,
-                params: 'episodeId: ' + episodeId + '，format=json，duration=true'
+                params: requestParams
             }, '该剧集暂无弹幕数据');
             customAlert('该剧集暂无弹幕数据');
             addLog('无弹幕数据', 'warn');
@@ -1069,7 +1623,7 @@ async function fetchDanmuForTest(episodeId, title, source, traceBase) {
             name: '弹幕',
             method: 'GET',
             url: commentUrl,
-            params: 'episodeId: ' + episodeId + '，format=json，duration=true',
+            params: requestParams,
             result: data.comments.length + ' 条弹幕'
         });
 
@@ -1086,17 +1640,32 @@ async function fetchDanmuForTest(episodeId, title, source, traceBase) {
             toolbarHtml += backBtnHtml('返回列表', 'backToEpisodeList()');
         }
         toolbarHtml += '<div class="danmu-export-btns">' +
-                '<button class="btn btn-sm btn-primary" onclick="exportDanmu(\\'json\\')">导出 JSON</button>' +
-                '<button class="btn btn-sm btn-primary" onclick="exportDanmu(\\'xml\\')">导出 XML</button>' +
+                '<select id="danmu-export-format" class="danmu-export-select" aria-label="导出格式">' +
+                    '<optgroup label="通用格式">' +
+                        '<option value="json">通用 JSON</option>' +
+                        '<option value="xml">Bilibili XML（内置）</option>' +
+                        '<option value="ass">ASS 字幕</option>' +
+                    '</optgroup>' +
+                    ${JSON.stringify(danAnyExportOptgroupsHtml)} +
+                '</select>' +
+                '<button class="btn btn-sm btn-primary" onclick="exportDanmu()">导出</button>' +
             '</div></div>';
 
         const filterCounts = getDanmuFilterCounts(data.comments);
         resultArea.innerHTML =
             toolbarHtml +
+            renderDanmuSourceUrl() +
             '<div class="danmu-stats" id="danmu-stats"></div>' +
             renderDanmuCallTrace(requestTrace) +
             '<div class="danmu-heatmap-container"><h3 class="danmu-section-title">弹幕热力图</h3><div class="danmu-heatmap" id="danmu-heatmap"></div></div>' +
             '<div class="danmu-list-area"><h3 class="danmu-section-title">弹幕列表</h3>' +
+                '<div class="danmu-list-tools">' +
+                    '<div class="preview-search danmu-search">' +
+                        '<input type="search" id="danmu-search-input" placeholder="搜索弹幕内容" aria-label="搜索弹幕内容" autocomplete="off" oninput="handleDanmuSearch(event)">' +
+                        '<button type="button" class="preview-search-clear" id="danmu-search-clear" onclick="clearDanmuSearch()" title="清除搜索" aria-label="清除搜索" hidden>&times;</button>' +
+                    '</div>' +
+                    '<span class="danmu-search-status" id="danmu-search-status" aria-live="polite"></span>' +
+                '</div>' +
                 renderDanmuFilterTabs(filterCounts) +
                 '<div class="danmu-list" id="danmu-list"></div>' +
                 '<button class="btn btn-primary danmu-load-more" id="danmu-load-more" onclick="loadMoreDanmu()">加载更多</button>' +
@@ -1128,39 +1697,79 @@ async function fetchDanmuForTest(episodeId, title, source, traceBase) {
 // =====================
 // 导出弹幕（直接请求后端获取格式化数据）
 // =====================
-async function exportDanmu(format) {
+function escapeDanmuXml(value, attribute) {
+    let text = String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    if (attribute) text = text.replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+    return text;
+}
+
+function downloadDanmuBlob(blob, fileName) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+}
+
+function exportLoadedCollection(format, safeTitle) {
+    if (format === 'json') {
+        const payload = {
+            errorCode: 0,
+            success: true,
+            errorMessage: '',
+            count: danmuTestState.allComments.length,
+            comments: danmuTestState.allComments,
+            videoDuration: danmuTestState.currentDuration
+        };
+        downloadDanmuBlob(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), safeTitle + '.json');
+        return true;
+    }
+    if (format === 'xml') {
+        const items = danmuTestState.allComments.map(comment =>
+            '<d p="' + escapeDanmuXml(comment.p || '', true) + '">' + escapeDanmuXml(comment.m || '', false) + '</d>'
+        ).join('');
+        const xml = '<?xml version="1.0" encoding="UTF-8"?><i>' + items + '</i>';
+        downloadDanmuBlob(new Blob([xml], { type: 'application/xml;charset=utf-8' }), safeTitle + '.xml');
+        return true;
+    }
+    return false;
+}
+
+async function exportDanmu() {
     const id = danmuTestState.currentEpisodeId;
     if (!id) { customAlert('无弹幕数据可导出'); return; }
+
+    const formatEl = document.getElementById('danmu-export-format');
+    const format = (formatEl && formatEl.value) || 'json';
 
     const title = danmuTestState.currentTitle || ('danmu_' + id);
     // 清理文件名中的非法字符
     const safeTitle = title.replace(/[\\\\/:*?"<>|]/g, '_');
 
-    addLog('导出弹幕 ' + format.toUpperCase() + '...', 'info');
+    addLog('导出弹幕 ' + format + '...', 'info');
     try {
-        const resp = await fetch(buildApiUrl('/api/v2/comment/' + id + '?format=' + format));
+        if (danmuTestState.currentCollectionEpisodeCount > 1 && exportLoadedCollection(format, safeTitle)) {
+            addLog('导出合集弹幕 ' + format + ' 成功（复用已下载数据）', 'success');
+            return;
+        }
+        const resp = await fetch(buildApiUrl('/api/v2/comment/' + id + '?format=' + encodeURIComponent(format)));
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
 
-        let content, mimeType;
-        if (format === 'xml') {
-            content = await resp.text();
-            mimeType = 'application/xml';
-        } else {
-            const data = await resp.json();
-            content = JSON.stringify(data, null, 2);
-            mimeType = 'application/json';
+        const contentType = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
+        if (format === 'ass' && contentType.split(';')[0].trim() !== 'text/x-ssa') {
+            throw new Error('后端未返回 ASS 字幕');
         }
-
-        const blob = new Blob([content], { type: mimeType });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = safeTitle + '.' + format;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
-        addLog('导出弹幕 ' + format.toUpperCase() + ' 成功', 'success');
+        const blob = contentType.includes('json')
+            ? new Blob([JSON.stringify(await resp.json(), null, 2)], { type: 'application/json' })
+            : new Blob([await resp.arrayBuffer()], { type: contentType || 'application/octet-stream' });
+        downloadDanmuBlob(blob, safeTitle + '.' + format);
+        addLog('导出弹幕 ' + format + ' 成功', 'success');
     } catch (e) {
         customAlert('导出失败: ' + e.message);
         addLog('导出失败: ' + e.message, 'error');
@@ -1367,18 +1976,57 @@ function renderDanmuFilterTabs(counts) {
 // =====================
 function applyDanmuFilter() {
     const filter = danmuTestState.currentFilter;
+    let filteredComments;
     if (filter === 'all') {
-        danmuTestState.filteredComments = danmuTestState.allComments;
+        filteredComments = danmuTestState.allComments;
     } else {
         const modeMap = { scroll: 1, top: 5, bottom: 4 };
         const targetMode = modeMap[filter];
-        danmuTestState.filteredComments = danmuTestState.allComments.filter(c => {
+        filteredComments = danmuTestState.allComments.filter(c => {
             const mode = parseDanmuMode(c.p);
             if (filter === 'scroll') return mode !== 4 && mode !== 5;
             return mode === targetMode;
         });
     }
+
+    const keywords = String(danmuTestState.currentSearchQuery || '')
+        .trim()
+        .toLocaleLowerCase()
+        .split(/\\s+/)
+        .filter(Boolean);
+    if (keywords.length > 0) {
+        filteredComments = filteredComments.filter(comment => {
+            const content = String((comment && comment.m) || '').toLocaleLowerCase();
+            return keywords.every(keyword => content.includes(keyword));
+        });
+    }
+
+    danmuTestState.filteredComments = filteredComments;
     danmuTestState.displayedCount = 0;
+    const status = document.getElementById('danmu-search-status');
+    if (status) {
+        status.textContent = keywords.length > 0 ? filteredComments.length + ' 条匹配' : '';
+    }
+}
+
+function handleDanmuSearch(event) {
+    const value = event && event.target ? event.target.value : '';
+    danmuTestState.currentSearchQuery = value;
+    const clearButton = document.getElementById('danmu-search-clear');
+    if (clearButton) clearButton.hidden = !value;
+    applyDanmuFilter();
+    renderDanmuList();
+}
+
+function clearDanmuSearch() {
+    const input = document.getElementById('danmu-search-input');
+    const clearButton = document.getElementById('danmu-search-clear');
+    if (input) input.value = '';
+    if (clearButton) clearButton.hidden = true;
+    danmuTestState.currentSearchQuery = '';
+    applyDanmuFilter();
+    renderDanmuList();
+    if (input) input.focus();
 }
 
 function filterDanmuList(type, event) {
@@ -1413,7 +2061,8 @@ function renderDanmuList() {
 
     const container = document.getElementById('danmu-list');
     if (danmuTestState.displayedCount === 0) {
-        container.innerHTML = html || '<p class="danmu-empty-text danmu-empty-list">无弹幕数据</p>';
+        const emptyText = danmuTestState.currentSearchQuery.trim() ? '未找到匹配的弹幕' : '无弹幕数据';
+        container.innerHTML = html || '<p class="danmu-empty-text danmu-empty-list">' + emptyText + '</p>';
     } else {
         container.insertAdjacentHTML('beforeend', html);
     }

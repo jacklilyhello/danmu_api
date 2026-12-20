@@ -22,7 +22,7 @@ export default class BaseHandler {
     // 重新初始化全局配置
     globals.reInit();
 
-    log("info", `[system] [Server] ✓ Environment variable updated successfully: ${key}`);
+    log("info", `[system] [server] ✓ Environment variable updated successfully: ${key}`);
     return true;
   }
 
@@ -38,7 +38,7 @@ export default class BaseHandler {
     // 重新初始化全局配置
     globals.reInit();
 
-    log("info", `[system] [Server] ✓ Environment variable deleted successfully: ${key}`);
+    log("info", `[system] [server] ✓ Environment variable deleted successfully: ${key}`);
     return true;
   }
 
@@ -64,7 +64,7 @@ export default class BaseHandler {
         category: config.category,
         type: config.type,
         description: config.description,
-        options: config.options // 仅对 select 和 multi-select 类型有效
+        options: config.options // 对 select、multi-select 和 combo 类型有效
       };
     }
     

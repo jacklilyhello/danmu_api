@@ -4,32 +4,40 @@ import { pipeline } from 'stream/promises';
 import fetch from 'node-fetch';
 import { globals } from '../configs/globals.js';
 import { log } from './log-util.js';
-import { titleMatches, normalizeSpaces, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from './common-util.js';
-import { simplized, traditionalized } from './zh-util.js';
+import { titleMatches, stripNonTitleChars, normalizeTitleForMatch, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, LANGUAGE_VERSION_REGEX } from './common-util.js';
+import { simplized } from './zh-util.js';
 
 // =====================
 // Bangumi Data 管理工具（https://github.com/bangumi-data/bangumi-data）
 // =====================
 
 let memoryCache = null;
+let memoryCacheGeneration = 0;
 let memoryCacheTime = 0;
 let isDownloading = false;
 let downloadLockTime = 0;
 let memoryFootprintMB = '0.00';
 let hasLoggedCacheWarning = false;
 let charInvertedIndex = new Map();
+let currentBackgroundDownload = null; // 在途后台下载 Promise：由 initBangumiData 在发起非阻塞刷新时写入，供边缘层 ctx.waitUntil 延长 Serverless 生命周期
 
-// 当前生效的数据源标识 ('custom' | 'official')
-let activeDataSource = 'custom';
-// 缓存已解析的版本号（进程内有效）
-let cachedCustomVersion = null;
+let activeDataSource = 'custom'; // 当前生效的数据源标识 ('custom' | 'official')
+let cachedCustomVersion = null; // 缓存已解析的版本号（进程内有效）
 let cachedOfficialVersion = null;
+let versionQueryPromise = null; // 版本查询并发锁：serverless环境下冻结时异步信号可能不生效，共享同一Promise避免重复探测
 
 // 定义缓存目录/文件名
 const CACHE_DIR = path.join(process.cwd(), '.cache');
 const CACHE_FILENAME = 'bangumi-data-cache.json';
 const DOWNLOAD_TIMEOUT_MS = 20000;
+// 裁剪后条目保留的字段清单：随裁剪结果写入缓存，加载时与当前清单比对。
+// 清单不一致说明缓存未按当前规则裁剪，缺少当前规则保留的字段，需重新下载原始数据后重新裁剪。
+export const PRUNED_ITEM_FIELDS = ['title', 'type', 'sites', 'begin', 'end', 'titleTranslate', '_flatText'];
 const queryCache = new Map();
+
+export function getBangumiDataGeneration() {
+    return memoryCacheGeneration;
+}
 
 // CDN 节点配置：自定义优先，官方备用
 const CDN_SOURCES = {
@@ -47,7 +55,6 @@ const CUSTOM_PACKAGE = '@wan0ge/bangumi-data';
 const OFFICIAL_PACKAGE = 'bangumi-data';
 
 // 预编译全局正则表达式
-const VALID_DUB_REGEX = /(?:普通[话話]|[国國][语語]|中文配音|中配|中文|[粤粵][语語]配音|[粤粵]配|[粤粵][语語]|[台臺]配|[台臺][语語]|港配|港[语語]|字幕|助[听聽]|日[语語]|日配|原版|原[声聲])(?:版)?/;
 const SUFFIX_CLEAN_REGEX = /(?:\s+|^)(?:第?\s*(?:\d+|[一二三四五六七八九十]+)\s*[季期部]|season\s*\d+|s\d+|part\s*\d+|act\s*\d+|phase\s*\d+|the\s+final\s+season|(?:movie|film|ova|oad|sp|剧场版|劇場版|续[篇集]|外传)(?![a-z]))|[:：~～]|\s+.*?篇|(?<=\s|^)\d+$/gi;
 const WHITESPACE_REGEX = /\s+/g;
 const COMMA_SPLIT_REGEX = /[,，]/;
@@ -103,7 +110,8 @@ function parseSemanticVersion(versionStr) {
 
 /**
  * 比较两个语义化版本号
- * 标准-semver 逐段数值比较
+ * 自定义版本格式 upstreamPatch*100+internalRev（patch≥1000时识别），
+ * 比较时还原为上游追踪版本以保证与官方版本号的正确对比
  * @param {string} verA 版本A
  * @param {string} verB 版本B
  * @returns {number} 正数表示 A>B, 负数表示 A<B, 0 表示相等
@@ -115,29 +123,34 @@ function compareVersions(verA, verB) {
 
     if (a.major !== b.major) return a.major - b.major;
     if (a.minor !== b.minor) return a.minor - b.minor;
-    if (a.patch !== b.patch) return a.patch - b.patch;
+
+    const patchA = a.patch >= 1000 ? Math.floor(a.patch / 100) : a.patch;
+    const patchB = b.patch >= 1000 ? Math.floor(b.patch / 100) : b.patch;
+    if (patchA !== patchB) return patchA - patchB;
 
     return 0;
 }
 
 /**
- * 从 npm registry 查询包的最新版本号
+ * 通过 CDN HEAD 请求获取包的精确版本号
+ * 利用 jsDelivr CDN 的 x-jsd-version 响应头提取模糊版号 @0.3 解析后的精确版本，
+ * HEAD 请求仅传输报头不传输数据体，比 NPM Registry API 轻量且不受限流影响
  * @param {string} packageName npm 包名
  * @returns {Promise<string|null>} 版本号或 null
  */
-async function fetchNpmLatestVersion(packageName) {
+async function fetchCdnLatestVersion(packageName) {
     try {
-        const url = `https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`;
-        log("info", `[请求模拟] HTTP GET: ${url}`);
+        const url = `https://cdn.jsdelivr.net/npm/${encodeURIComponent(packageName)}@0.3/dist/data.json`;
+        log("info", `[system] [请求模拟] HTTP HEAD: ${url}`);
         const response = await fetch(url, {
-            headers: { 'Accept': 'application/json' },
+            method: 'HEAD',
+            headers: { 'Accept': '*/*' },
             signal: AbortSignal.timeout(8000)
         });
         if (!response.ok) return null;
-        const data = await response.json();
-        return data?.version || null;
+        return response.headers.get('x-jsd-version') || null;
     } catch (e) {
-        log("warn", `[Utils] [Bangumi-Data] 查询 ${packageName} 版本号失败: ${e.message}`);
+        log("warn", `[system] [Bangumi-Data] 查询 ${packageName} 版本号失败: ${e.message}`);
         return null;
     }
 }
@@ -146,37 +159,91 @@ async function fetchNpmLatestVersion(packageName) {
  * 智能选择数据源：比较自定义构建与官方版本的版本号决定使用哪个
  *
  * 切换规则：
- * - 自定义版本 >= 官方版本 → 使用自定义源（正常维护状态）
- * - 官方版本 > 自定义版本 → 切换到官方源（自定义已停止维护）
+ * - 官方版本领先自定义版本不足两个版本 → 使用自定义源（正常维护状态）
+ * - 官方版本领先自定义版本两个版本及以上 → 切换到官方源（自定义已停止维护）
  * - 版本查询失败 → 默认使用自定义源
  *
  * @returns {Promise<'custom'|'official'>} 应使用的数据源标识
  */
 async function selectBestDataSource() {
+    // 复用已在进行中的版本查询Promise，避免serverless冻结恢复后重复HEAD探测
+    if (versionQueryPromise) return versionQueryPromise;
+    versionQueryPromise = (async () => {
     try {
         const [customVer, officialVer] = await Promise.all([
-            cachedCustomVersion || fetchNpmLatestVersion(CUSTOM_PACKAGE),
-            cachedOfficialVersion || fetchNpmLatestVersion(OFFICIAL_PACKAGE)
+            cachedCustomVersion || fetchCdnLatestVersion(CUSTOM_PACKAGE),
+            cachedOfficialVersion || fetchCdnLatestVersion(OFFICIAL_PACKAGE)
         ]);
 
         if (customVer) cachedCustomVersion = customVer;
         if (officialVer) cachedOfficialVersion = officialVer;
 
         if (!customVer || !officialVer) {
-            log("info", `[Utils] [Bangumi-Data] 版本检测不完整 (custom=${customVer}, official=${officialVer})，默认使用自定义源`);
+            log("info", `[system] [Bangumi-Data] 版本检测不完整 (custom=${customVer}, official=${officialVer})，默认使用自定义源`);
             return 'custom';
         }
 
-        const cmp = compareVersions(customVer, officialVer);
-        const selected = cmp >= 0 ? 'custom' : 'official';
+        // 官方版本领先两个版本及以上才切换到官方源
+        const selected = compareVersions(officialVer, customVer) >= 2 ? 'official' : 'custom';
 
-        log("info", `[Utils] [Bangumi-Data] 版本对比: @wan0ge/bangumi-data@${customVer} vs bangumi-data@${officialVer} => 使用${selected === 'custom' ? '自定义' : '官方'}源`);
+        log("info", `[system] [Bangumi-Data] 版本对比: @wan0ge/bangumi-data@${customVer} vs bangumi-data@${officialVer} => 使用${selected === 'custom' ? '自定义' : '官方'}源`);
 
         return selected;
     } catch (e) {
-        log("warn", `[Utils] [Bangumi-Data] 数据源选择异常，回退到自定义源: ${e.message}`);
+        log("warn", `[system] [Bangumi-Data] 数据源选择异常，回退到自定义源: ${e.message}`);
         return 'custom';
     }
+    })();
+    versionQueryPromise.finally(() => { versionQueryPromise = null; });
+    return versionQueryPromise;
+}
+
+// 数据下载触发时机：仅在 searchBangumiData 消费路径进入时触发下载；开关关闭或无所消费源时不下载
+// 开启时复用 initBangumiData 加载/下载，并发调用等待同一就绪缓存而不重复请求
+export async function ensureBangumiDataReady(deployPlatform = globals.deployPlatform) {
+    if (!globals.useBangumiData) return;
+    await initBangumiData(deployPlatform, true);
+}
+
+// 配置变更后同步 Bangumi Data 生命周期：开关开启立即下载（已缓存则幂等），关闭释放缓存
+// 调用前须保证 globals.useBangumiData 已反映最新配置（watcher 场景须先同步内存开关）
+export function syncBangumiDataLifecycleOnConfigChange(deployPlatform = globals.deployPlatform) {
+    if (globals.useBangumiData) {
+        initBangumiData(deployPlatform, true).catch(console.error);
+    } else {
+        clearBangumiDataCache(true);
+    }
+}
+
+// 读取在途后台下载 Promise，供边缘运行时在请求响应后延长生命周期（无在途时返回 null）
+export function getBackgroundDownload() {
+    return currentBackgroundDownload;
+}
+
+// 边缘运行时在响应返回后延长生命周期：仅在存在在途后台下载且运行时提供 waitUntil 时注册
+export function extendBangumiDownloadLifecycle(ctx) {
+    if (ctx && typeof ctx.waitUntil === 'function' && currentBackgroundDownload) {
+        ctx.waitUntil(currentBackgroundDownload);
+    }
+}
+
+// 判断磁盘缓存是否未按当前规则裁剪：登记字段清单与当前清单不一致即说明缓存缺少当前规则保留的字段。
+// 该类缓存需重新下载原始数据后按当前规则裁剪（例如弹弹源集补全所需的放送结束时间）。
+export function isCacheFormatOutdated(cache) {
+    if (!Array.isArray(cache?.items) || cache.items.length === 0) return false;
+    const fields = Array.isArray(cache.prunedFields) ? cache.prunedFields : [];
+    return fields.join(',') !== PRUNED_ITEM_FIELDS.join(',');
+}
+
+// 发起后台静默下载并记录在途 Promise：下载完成时复位状态，供 getBackgroundDownload 暴露给边缘层
+function startDownload(cachePath) {
+    isDownloading = true;
+    downloadLockTime = Date.now();
+    currentBackgroundDownload = downloadAndCache(cachePath).finally(() => {
+        isDownloading = false;
+        currentBackgroundDownload = null;
+    });
+    return currentBackgroundDownload;
 }
 
 /**
@@ -187,7 +254,7 @@ async function selectBestDataSource() {
  * @param {boolean} isDataDependentRequest - 当前是否为强依赖数据的核心接口请求
  * @returns {Promise<void>}
  */
-export async function initBangumiData(deployPlatform, isDataDependentRequest = false, ctx = null) {
+export async function initBangumiData(deployPlatform, isDataDependentRequest = false) {
     if (!globals.useBangumiData) return;
 
     let cachePath = null;
@@ -198,19 +265,19 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
         if (fs.existsSync(CACHE_DIR)) {
             cachePath = path.join(CACHE_DIR, CACHE_FILENAME);
         } else if (!hasLoggedCacheWarning) {
-            log("warn", "[Utils] [Bangumi-Data] 未检测到根目录的 .cache 文件夹！");
-            log("warn", "[Utils] [Bangumi-Data] 按照项目规范，请手动挂载或创建 .cache 目录以启用持久化。");
-            log("warn", "[Utils] [Bangumi-Data] 本次运行已退化为纯内存模式 (重启后需重新下载)。");
+            log("warn", "[system] [Bangumi-Data] 未检测到根目录的 .cache 文件夹！");
+            log("warn", "[system] [Bangumi-Data] 按照项目规范，请手动挂载或创建 .cache 目录以启用持久化。");
+            log("warn", "[system] [Bangumi-Data] 本次运行已退化为纯内存模式 (重启后需重新下载)。");
             hasLoggedCacheWarning = true;
         }
     } else if (!hasLoggedCacheWarning) {
-        log("info", `[Utils] [Bangumi-Data] 检测到 ${deployPlatform} 云环境，当前运行于纯内存加速模式。`);
+        log("info", `[system] [Bangumi-Data] 检测到 ${deployPlatform} 云环境，当前运行于纯内存加速模式。`);
         hasLoggedCacheWarning = true;
     }
 
     // 幽灵死锁自愈机制 (针对 Serverless 强杀)
     if (isDownloading && (Date.now() - downloadLockTime > DOWNLOAD_TIMEOUT_MS)) {
-        log("warn", "[Utils] [Bangumi-Data] 检测到下载状态锁死 (由于 Serverless 进程休眠/强杀导致)，强制释放锁...");
+        log("warn", "[system] [Bangumi-Data] 检测到下载状态锁死 (由于 Serverless 进程休眠/强杀导致)，强制释放锁...");
         isDownloading = false;
     }
 
@@ -222,10 +289,8 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
 
         // 当内存过期或配置强制更新时，仅在核心请求触发后台静默更新
         if (isDataDependentRequest && !isDownloading) {
-            log("info", `[Utils] [Bangumi-Data] 内存数据${cacheDays === 0 ? '强制更新' : '已过期'}，保留老数据服务本次请求，启动后台静默更新...`);
-            isDownloading = true;
-            downloadLockTime = Date.now();
-            downloadAndCache(cachePath).finally(() => { isDownloading = false; });
+            log("info", `[system] [Bangumi-Data] 内存数据${cacheDays === 0 ? '强制更新' : '已过期'}，保留老数据服务本次请求，启动后台静默更新...`);
+            startDownload(cachePath);
         }
         return;
     }
@@ -238,15 +303,20 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
             const startTime = Date.now(); 
 
             memoryCache = JSON.parse(fs.readFileSync(cachePath, 'utf-8'));
+            memoryCacheGeneration++;
 
-            // 兼容旧版缓存：静默热升级，应用预处理规则生成特征指纹并更新磁盘文件
-            if (memoryCache?.items?.length > 0 && memoryCache.items[0]._flatText === undefined) {
-                memoryCache = pruneBangumiData(memoryCache);
-                fs.writeFileSync(cachePath, JSON.stringify(memoryCache), 'utf-8');
-				buildInvertedIndex(memoryCache.items);
-            } else if (memoryCache?.items?.length > 0) {
-                // 内存读取流程：倒排索引结构非持久化存储，需依据内存数据触发重建
+            // 兼容既有缓存：特征指纹缺失时就地重建，供本次检索使用。
+            // 缓存登记的字段清单与当前不一致时说明其未按当前规则裁剪，保留现有数据服务本次请求并在后台串行下载重新裁剪，不阻塞当前操作。
+            if (memoryCache?.items?.length > 0) {
+                // 判定须先于就地重建：重建会登记当前字段清单，使重建后的缓存无法再体现原始裁剪规则
+                const outdated = isCacheFormatOutdated(memoryCache);
+                if (memoryCache.items[0]._flatText === undefined) memoryCache = pruneBangumiData(memoryCache);
+                // 倒排索引结构非持久化存储，需依据内存数据触发重建
                 buildInvertedIndex(memoryCache.items);
+                if (outdated && !isDownloading) {
+                    log("info", "[system] [Bangumi-Data] 本地缓存未按当前规则裁剪，缺少当前规则保留的字段，保留现有数据服务本次请求，启动后台静默更新...");
+                    startDownload(cachePath);
+                }
             }
 
             const memAfter = process.memoryUsage().heapUsed;
@@ -255,46 +325,39 @@ export async function initBangumiData(deployPlatform, isDataDependentRequest = f
             const totalMemMB = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
             memoryCacheTime = Date.now(); 
 
-            log("info", `[Utils] [Bangumi-Data] 成功从本地磁盘加载基础数据，条目数: ${memoryCache.items.length}，解析耗时: ${loadTimeMs} ms，约占内存: ${memoryFootprintMB} MB`);
+            log("info", `[system] [Bangumi-Data] 成功从本地磁盘加载基础数据，条目数: ${memoryCache.items.length}，解析耗时: ${loadTimeMs} ms，约占内存: ${memoryFootprintMB} MB`);
 
             if (cacheDays === 0 || (Date.now() - stats.mtimeMs >= expireMs)) {
                 if (isDataDependentRequest && !isDownloading) {
-                    log("info", `[Utils] [Bangumi-Data] 磁盘数据${cacheDays === 0 ? '强制更新' : '已过期'}，保留老数据服务本次请求，启动后台静默更新...`);
-                    isDownloading = true;
-                    downloadLockTime = Date.now();
-                    downloadAndCache(cachePath).finally(() => { isDownloading = false; });
+                    log("info", `[system] [Bangumi-Data] 磁盘数据${cacheDays === 0 ? '强制更新' : '已过期'}，保留老数据服务本次请求，启动后台静默更新...`);
+                    startDownload(cachePath);
                 }
             }
             return;
         } catch (e) {
-            log("error", "[Utils] [Bangumi-Data] 磁盘缓存解析失败，准备重新下载", e.message);
+            log("error", "[system] [Bangumi-Data] 磁盘缓存解析失败，准备重新下载", e.message);
             memoryCache = null; 
+            memoryCacheGeneration++;
         }
     }
 
     // 内存与磁盘均无有效数据时的获取逻辑
     if (!isDownloading) {
-        log("info", `[Utils] [Bangumi-Data] 未命中任何有效缓存，正在获取基础数据...`);
-        isDownloading = true;
-        downloadLockTime = Date.now();
+        log("info", `[system] [Bangumi-Data] 未命中任何有效缓存，正在获取基础数据...`);
 
-        const downloadPromise = downloadAndCache(cachePath).finally(() => { isDownloading = false; });
+        const downloadPromise = startDownload(cachePath);
 
         if (isDataDependentRequest) {
             await downloadPromise; 
         } else {
-            log("info", `[Utils] [Bangumi-Data] 当前非核心请求，数据获取转入后台异步执行`);
-            if (ctx && typeof ctx.waitUntil === 'function') {
-                log("info", `[Utils] [Bangumi-Data] 调用 ctx.waitUntil 延长 Serverless 生命周期`);
-                ctx.waitUntil(downloadPromise);
-            }
+            log("info", `[system] [Bangumi-Data] 当前非核心请求，数据获取转入后台异步执行`);
         }
     } else if (isDataDependentRequest) {
-        log("info", `[Utils] [Bangumi-Data] 正在等待基础数据下载完成...`);
+        log("info", `[system] [Bangumi-Data] 正在等待基础数据下载完成...`);
         let waitCount = 0;
         while (isDownloading) {
             if (waitCount > 150) { // 最多等待 15 秒 (150 * 100ms)
-                log("warn", "[Utils] [Bangumi-Data] 等待排队超时，放弃等待");
+                log("warn", "[system] [Bangumi-Data] 等待排队超时，放弃等待");
                 isDownloading = false;
                 break;
             }
@@ -318,7 +381,7 @@ const ALLOWED_SITES = new Set([
  * @returns {Object} 包含精简后 items 数组的对象
  */
 function pruneBangumiData(rawData) {
-    if (!rawData || !rawData.items) return { items: [] };
+    if (!rawData || !rawData.items) return { prunedFields: PRUNED_ITEM_FIELDS, items: [] };
 
     const prunedItems = [];
 
@@ -350,6 +413,8 @@ function pruneBangumiData(rawData) {
             sites: validSites
         };
         if (item.begin) prunedItem.begin = item.begin;
+        // 放送结束时间供弹弹源详情接口在集缺失时推理作品应有的集数（Bangumi Data 供多个源读取，该字段仅此用途读取）
+        if (item.end) prunedItem.end = item.end;
         if (item.titleTranslate) prunedItem.titleTranslate = item.titleTranslate;
 
         // 构建聚合特征指纹：合并所有标题，强制转换为简体，并进行统一字符集规范化及小写转换
@@ -363,12 +428,11 @@ function pruneBangumiData(rawData) {
             }
         }
 
-        const normalizedStr = simplized(str);
-        prunedItem._flatText = normalizeSpaces(normalizedStr).toLowerCase().replace(SUFFIX_CLEAN_REGEX, '');
+        prunedItem._flatText = normalizeTitleForMatch(str).toLowerCase().replace(SUFFIX_CLEAN_REGEX, '');
         prunedItems.push(prunedItem);
     }
 
-    return { items: prunedItems };
+    return { prunedFields: PRUNED_ITEM_FIELDS, items: prunedItems };
 }
 
 /**
@@ -378,7 +442,7 @@ function pruneBangumiData(rawData) {
  * @returns {Promise<void>}
  */
 async function downloadAndCache(cachePath) {
-    log("info", "[Utils] [Bangumi-Data] 开始优选节点下载最新数据并执行精简...");
+    log("info", "[system] [Bangumi-Data] 开始优选节点下载最新数据并执行精简...");
     try {
         const memBefore = process.memoryUsage().heapUsed;
         const startTime = Date.now();
@@ -398,7 +462,7 @@ async function downloadAndCache(cachePath) {
         const controllers = CDNS.map(() => new AbortController());
 
         CDNS.forEach(url => {
-            log("info", `[请求模拟] HTTP GET: ${url}`);
+            log("info", `[system] [请求模拟] HTTP GET: ${url}`);
         });
 
         // 构建完整下载任务的 Promise 数组
@@ -457,10 +521,11 @@ async function downloadAndCache(cachePath) {
         }
 
         const downloadTime = ((Date.now() - startTime) / 1000).toFixed(2);
-        log("info", `[Utils] [Bangumi-Data] 精简数据已成功写入磁盘 (节点: ${new URL(winner.url).hostname} ,阶段耗时: ${downloadTime} 秒)`);
+        log("info", `[system] [Bangumi-Data] 精简数据已成功写入磁盘 (节点: ${new URL(winner.url).hostname} ,阶段耗时: ${downloadTime} 秒)`);
 
         // 数据处理流
         memoryCache = winner.resultData;
+        memoryCacheGeneration++;
         parseTimeMs = winner.pruneCost;
 		buildInvertedIndex(memoryCache.items);
         queryCache.clear();
@@ -472,11 +537,11 @@ async function downloadAndCache(cachePath) {
         const totalMemMB = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
         memoryCacheTime = Date.now();
 
-        log("info", `[Utils] [Bangumi-Data] 加载到内存成功，保留/原始条目数: ${memoryCache.items.length} / ${winner.originalCount}，处理耗时: ${parseTimeMs} ms，全链路总耗时: ${totalTime} 秒，净增内存: ${memoryFootprintMB} MB (当前项目总占用: ${totalMemMB} MB)`);
+        log("info", `[system] [Bangumi-Data] 加载到内存成功，保留/原始条目数: ${memoryCache.items.length} / ${winner.originalCount}，处理耗时: ${parseTimeMs} ms，全链路总耗时: ${totalTime} 秒，净增内存: ${memoryFootprintMB} MB (当前项目总占用: ${totalMemMB} MB)`);
     } catch (e) {
         // 提取所有请求均失败时的具体错误信息
         const errorMessage = e instanceof AggregateError ? e.errors.map(err => err.message).join(' | ') : e.message;
-        log("error", "[Utils] [Bangumi-Data] 下载失败 (所有 CDN 均未响应或报错):", errorMessage);
+        log("error", "[system] [Bangumi-Data] 下载失败 (所有 CDN 均未响应或报错):", errorMessage);
     }
 }
 
@@ -489,6 +554,7 @@ async function downloadAndCache(cachePath) {
  * @returns {Array<Object>} 匹配的动漫条目数组
  */
 export async function searchBangumiData(keyword, siteKeys) {
+    await ensureBangumiDataReady();
     if (!memoryCache || !memoryCache.items) return [];
 
     let searchPromise = queryCache.get(keyword);
@@ -497,19 +563,15 @@ export async function searchBangumiData(keyword, siteKeys) {
         searchPromise = (async () => {
             const matched = [];
 
-            // 保留完整的繁简变体数组用于最终的精准校验阶段
-            let searchTerms = [keyword];
-            try {
-                searchTerms = [...new Set([keyword, simplized(keyword), traditionalized(keyword)])];
-            } catch (e) {}
+            const searchTerms = [keyword];
 
             // 提取核心检索词：基于底层指纹的简体单向收束特性，仅提取简体核心词用于极速初筛
             const unifiedKeyword = simplized(keyword);
             const coreKws = [unifiedKeyword].map(kw => {
                 let core = kw.replace(SUFFIX_CLEAN_REGEX, '');
-                core = normalizeSpaces(core).toLowerCase();
+                core = stripNonTitleChars(core).toLowerCase();
                 // 当规范化后字符过短时，降级使用仅规范化的原始词作为初筛条件
-                return core.length >= 2 ? core : normalizeSpaces(kw).toLowerCase();
+                return core.length >= 2 ? core : stripNonTitleChars(kw).toLowerCase();
             }).filter(k => k.length > 0);
 
             let candidateIndices = null; 
@@ -649,16 +711,20 @@ export async function searchBangumiData(keyword, siteKeys) {
             else if (querySeason === 1) {
                 return itemSeason === null || itemSeason === 1;
             }
+            // Season 00 仅接受明确标记为特别篇/OVA 的条目。
+            else if (querySeason === 0) {
+                return itemSeason === 0;
+            }
             return true;
         });
 
-        // 仅当过滤后结果不为空时应用，防止由于解析缺失导致结果被误杀清空
-        if (tempFiltered.length > 0) {
+        // S00 必须保持严格过滤；其他季度仍在过滤为空时回退，防止解析缺失导致结果被误杀清空。
+        if ((querySeason === 0 && tempFiltered.length === 0) || tempFiltered.length > 0) {
             finalItems = tempFiltered;
         }
     }
 
-    const validDubRegex = VALID_DUB_REGEX;
+    const validDubRegex = LANGUAGE_VERSION_REGEX;
     const results = [];
 
     // 特定站点分发与区域版本/配音版本构建
@@ -696,7 +762,7 @@ export async function searchBangumiData(keyword, siteKeys) {
                         const dubName = parts[0].trim(); const dubId = parts[1].trim();
                         if (dubId && validDubRegex.test(dubName)) {
                             additionalDubs.push({
-                                title: item.title, titles: [...titles], begin: item.begin,
+                                title: item.title, titles: [...titles], begin: item.begin, end: item.end,
                                 siteId: dubId, matchedSiteKey: matchedSite.site,
                                 type: item.type, typeStr: typeStr, typeId: typeId, titleSuffix: ` ${dubName}${baseSuffix}`,
                                 season_id: relatedMap.get(dubId) || null
@@ -717,7 +783,7 @@ export async function searchBangumiData(keyword, siteKeys) {
             currentItemSuffix += baseSuffix;
 
             results.push({
-                title: item.title, titles: [...titles], begin: item.begin,
+                title: item.title, titles: [...titles], begin: item.begin, end: item.end,
                 siteId: matchedSite.id, matchedSiteKey: matchedSite.site,
                 type: item.type, typeStr: typeStr, typeId: typeId, titleSuffix: currentItemSuffix,
                 // 传递 bilibili 系列站点的 season_id 供直接构建分集请求
@@ -730,7 +796,41 @@ export async function searchBangumiData(keyword, siteKeys) {
             results.push(...additionalDubs);
         }
     }
-    return results;
+
+    return dedupeBangumiSearchResults(results, keyword);
+}
+
+// 对搜索结果精确匹配优先排序并按源去重，同源多条目保留标题精确命中检索词的一条、其余标题并入别名；tmdb 不分季且按标题消费，不参与去重
+export function dedupeBangumiSearchResults(results, keyword) {
+    const exactKeyword = normalizeTitleForMatch(keyword);
+    results.sort((a, b) => {
+        const aExact = a.titles.some(t => t && normalizeTitleForMatch(t) === exactKeyword);
+        const bExact = b.titles.some(t => t && normalizeTitleForMatch(t) === exactKeyword);
+        if (aExact && !bExact) return -1;
+        if (!aExact && bExact) return 1;
+        return 0;
+    });
+
+    const dedupedResults = [];
+    const seenSourceIds = new Map();
+    for (const r of results) {
+        if (r.matchedSiteKey === 'tmdb') {
+            dedupedResults.push(r);
+            continue;
+        }
+        const dedupeKey = `${r.matchedSiteKey}:${r.siteId}`;
+        const keepIdx = seenSourceIds.get(dedupeKey);
+        if (keepIdx === undefined) {
+            seenSourceIds.set(dedupeKey, dedupedResults.length);
+            dedupedResults.push(r);
+        } else {
+            const kept = dedupedResults[keepIdx];
+            for (const t of r.titles) {
+                if (t && !kept.titles.includes(t)) kept.titles.push(t);
+            }
+        }
+    }
+    return dedupedResults;
 }
 
 /**
@@ -742,11 +842,12 @@ export function clearBangumiDataCache(clearDisk = false) {
     if (memoryCache !== null) {
         const itemCount = memoryCache.items ? memoryCache.items.length : 0;
         memoryCache = null; // 切断引用，等待 GC 回收
+        memoryCacheGeneration++;
         memoryCacheTime = 0; // 重置寿命时钟
         queryCache.clear(); // 释放查询缓存
         charInvertedIndex.clear(); // 释放倒排索引内存
         const totalMemMB = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
-        log("info", `[Utils] [Bangumi-Data] 内存缓存已主动释放 (原条目数: ${itemCount}，释放: ${memoryFootprintMB} MB，当前项目总占用: ${totalMemMB} MB)`);
+        log("info", `[system] [Bangumi-Data] 内存缓存已主动释放 (原条目数: ${itemCount}，释放: ${memoryFootprintMB} MB，当前项目总占用: ${totalMemMB} MB)`);
         memoryFootprintMB = '0.00'; // 重置探针
         hasLoggedCacheWarning = false; // 重置警告标记
     }
@@ -762,9 +863,9 @@ export function clearBangumiDataCache(clearDisk = false) {
                 const tmpPath = `${cachePath}.tmp${i}`;
                 if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
             }
-            log("info", `[Utils] [Bangumi-Data] 磁盘缓存已同步清理`);
+            log("info", `[system] [Bangumi-Data] 磁盘缓存已同步清理`);
         } catch (e) {
-            log("error", `[Utils] [Bangumi-Data] 磁盘缓存清理失败: ${e.message}`);
+            log("error", `[system] [Bangumi-Data] 磁盘缓存清理失败: ${e.message}`);
         }
     }
 }
