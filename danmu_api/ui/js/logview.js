@@ -56,50 +56,67 @@ function getLogCategory(message) {
 }
 
 // 日志相关
+// 判断日志视图是否处于可见状态，用于避免在非日志页面产生无谓的全量 DOM 重建
+function isLogViewVisible() {
+    const section = document.getElementById('logs-section');
+    return !!section && section.classList.contains('active');
+}
+
 function addLog(message, type = 'info') {
     const timestamp = new Date().toLocaleTimeString();
-    logs.push({ timestamp, message, type });
+    // 前端通知是独立记录，没有首标签时归入 system，不跟随上一条服务端日志的分类
+    const category = getLogCategory(message);
+    logs.push({ timestamp, message, type, _category: category === '_inherit_' ? 'system' : category });
     if (logs.length > 100) logs.shift();
-    renderLogs();
+    // 仅当日志视图可见时才重建 DOM；切到其他页面期间产生的日志仅追加到数组，回到日志视图并重新渲染时再统一呈现，避免每次切换区块都全量重建
+    if (isLogViewVisible()) {
+        renderLogs();
+    }
 }
 
 function renderLogs() {
     const container = document.getElementById('log-container');
     const filterContainer = document.getElementById('log-filters') || createFilterContainer();
     
-    let filteredLogs = logs;
-    if (currentLogFilter !== 'ALL') {
-        // 采用严格归属校验，同时支持续行上下文继承
-        let lastCategory = 'system';
-        filteredLogs = logs.filter(log => {
-            let category = getLogCategory(log.message);
-            if (category === '_inherit_') {
-                // 续行继承上一个明确分类行
-                category = lastCategory;
-            } else {
-                lastCategory = category;
-            }
-            return category === currentLogFilter;
-        });
-    }
-
-    container.innerHTML = filteredLogs.map(log => {
-        let highlightedMessage = log.message;
+    // 全量日志一次性构建 DOM，归属分类解析后写入 data-category 供筛选显隐使用，续行继承上一行的分类，保证筛选时上下文完整
+    let lastCategory = 'system';
+    container.innerHTML = logs.map(log => {
+        let category = log._category;
+        if (category === '_inherit_') {
+            category = lastCategory;
+        } else {
+            lastCategory = category;
+        }
         
-        // 行首连续标签高亮 (需双重转义)
-        const prefixMatch = log.message.match(/^(?:\\s*\\[[^\\]]+\\])+/);
+        // 消息先转义再高亮行首标签：日志含搜索词、标题等外部输入，原文中的 HTML 不得作为标签解析
+        const escapedMessage = escapeHtml(log.message);
+        let highlightedMessage = escapedMessage;
+
+        // 行首连续标签高亮
+        const prefixMatch = escapedMessage.match(/^(?:\\s*\\[[^\\]]+\\])+/);
         if (prefixMatch) {
             const prefix = prefixMatch[0];
-            const rest = log.message.slice(prefix.length);
+            const rest = escapedMessage.slice(prefix.length);
             const coloredPrefix = prefix.replace(/\\[([^\\]]+)\\]/g, '<span class="log-tag">[$1]</span>');
             highlightedMessage = coloredPrefix + rest;
         }
         
-        return \`<div class="log-entry \${log.type}">[\${log.timestamp}] \${highlightedMessage}</div>\`;
+        return \`<div class="log-entry \${escapeHtml(log.type)}" data-category="\${escapeHtml(category)}">[\${escapeHtml(log.timestamp)}] \${highlightedMessage}</div>\`;
     }).join('');
+    applyLogFilter();
     container.scrollTop = container.scrollHeight;
     
     updateFilterUI();
+}
+
+// 按当前筛选分类切换日志行显隐，复用已构建的 DOM 而不重建
+function applyLogFilter() {
+    const container = document.getElementById('log-container');
+    const showAll = currentLogFilter === 'ALL';
+    const entries = container.children;
+    for (let i = 0; i < entries.length; i++) {
+        entries[i].classList.toggle('log-entry-hidden', !showAll && entries[i].dataset.category !== currentLogFilter);
+    }
 }
 
 function createFilterContainer() {
@@ -114,8 +131,8 @@ function createFilterContainer() {
 // 标签显示顺序：ALL → 系统 → 工具 → 源，组内字母序
 const tagGroupOrder = [
     ['system', 'ai'],
-    ['utils', 'cache', 'merge'],
-    ['360kan', 'aiyifan', 'animeko', 'bahamut', 'bilibili', 'custom', 'dandan', 'douban', 'hanjutv', 'iqiyi', 'leshi', 'maiduidui', 'mango', 'migu', 'other', 'renren', 'sohu', 'tencent', 'tmdb', 'vod', 'xigua', 'youku'],
+    ['cache', 'merge'],
+    ['360kan', '5dm', 'aiyifan', 'animeko', 'bahamut', 'bilibili', 'custom', 'dandan', 'douban', 'hanjutv', 'hongguo', 'iqiyi', 'lanerc', 'leshi', 'local', 'maiduidui', 'mango', 'migu', 'other', 'renren', 'sohu', 'tencent', 'tmdb', 'vod', 'xigua', 'youku'],
 ];
 const tagOrderMap = {};
 tagGroupOrder.forEach((group, gi) => group.forEach((tag, ti) => tagOrderMap[tag] = gi * 1000 + ti));
@@ -127,8 +144,7 @@ function updateFilterUI() {
     const currentTags = new Set();
     let lastCategory = 'system';
     logs.forEach(log => {
-        let category = getLogCategory(log.message);
-        // 续行继承上一个明确分类行
+        let category = log._category;
         if (category === '_inherit_') {
             category = lastCategory;
         } else {
@@ -150,8 +166,31 @@ function updateFilterUI() {
 
 window.setLogFilter = function(tag) {
     currentLogFilter = tag;
-    renderLogs();
+    // 切换筛选仅控制已有日志行的显隐，不重建 DOM
+    applyLogFilter();
+    const container = document.getElementById('log-container');
+    container.scrollTop = container.scrollHeight;
+    updateFilterUI();
 };
+
+// 解析 /api/logs 的行文本：每行形如 [时间戳] 级别: 消息，空行忽略；
+// 不构成记录的行是同一条记录消息的续行，分类标记为继承，渲染时沿用上一行
+function parseLogLines(logText) {
+    return logText
+        .split('\\n')
+        .filter(line => line.trim() !== '')
+        .map(line => {
+            // 解析日志行，提取时间戳、级别和消息
+            const match = line.match(/\\[([^\\]]+)\\] (\\w+): (.*)/);
+            const message = match ? match[3] : line;
+            return {
+                timestamp: match ? match[1] : new Date().toLocaleTimeString(),
+                type: match ? match[2] : 'info',
+                message: message,
+                _category: match ? getLogCategory(message) : '_inherit_'
+            };
+        });
+}
 
 // 从API获取真实日志数据
 async function fetchRealLogs() {
@@ -161,27 +200,7 @@ async function fetchRealLogs() {
         if (!response.ok) {
             throw new Error(\`HTTP error! status: \${response.status}\`);
         }
-        const logText = await response.text();
-        // 解析日志文本为数组
-        const logLines = logText.split('\\n').filter(line => line.trim() !== '');
-        // 转换为logs数组格式
-        logs = logLines.map(line => {
-            // 解析日志行，提取时间戳、级别和消息
-            const match = line.match(/\\[([^\\]]+)\\] (\\w+): (.*)/);
-            if (match) {
-                return {
-                    timestamp: match[1],
-                    type: match[2],
-                    message: match[3]
-                };
-            }
-            // 如果无法解析，返回原始行
-            return {
-                timestamp: new Date().toLocaleTimeString(),
-                type: 'info',
-                message: line
-            };
-        });
+        logs = parseLogLines(await response.text());
         renderLogs();
     } catch (error) {
         console.error('Failed to fetch logs:', error);
@@ -237,7 +256,7 @@ async function clearLogs() {
 function highlightJSON(obj) {
     let json = JSON.stringify(obj, null, 2);
     // 转义HTML特殊字符
-    json = json.replace(/&/g, '&').replace(/</g, '<').replace(/>/g, '>');
+    json = json.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     
     // 高亮JSON语法
     return json.replace(/("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g, function (match) {

@@ -2,14 +2,23 @@ import BaseSource from './base.js';
 import { globals } from '../configs/globals.js';
 import { log } from "../utils/log-util.js";
 import { httpGet, httpGetWithStreamCheck } from "../utils/http-util.js";
-import { parseDanmakuBase64, md5, convertToAsciiSum, decodeHtmlEntities } from "../utils/codec-util.js";
+import { parseDanmakuBase64, base64ToBytes, md5, convertToAsciiSum, decodeHtmlEntities } from "../utils/codec-util.js";
+import { importSourceDanAny } from "../utils/dan-any.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
-import { titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, extractEpisodeNumberFromTitle } from "../utils/common-util.js";
+import { titleMatches, titleDecisionMeta, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, extractEpisodeNumberFromTitle, withDubVersionLabel, stripDubVersionLabel, normalizeTitleForMatch, formatDubVersionTitle } from "../utils/common-util.js";
+import { recordTitleDecision } from "../utils/pipeline-trace.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 import { simplized } from "../utils/zh-util.js";
 import { getTmdbJaOriginalTitle, smartTitleReplace } from "../utils/tmdb-util.js";
 import { searchBangumiData } from '../utils/bangumi-data-util.js';
+
+// 两个标题去掉配音版本标注后是否一致，用于识别同一作品的不同配音季
+const sameTitleExceptDubVersion = (left, right) => {
+  const a = normalizeTitleForMatch(stripDubVersionLabel(left)).toLowerCase();
+  const b = normalizeTitleForMatch(stripDubVersionLabel(right)).toLowerCase();
+  return Boolean(a && a === b);
+};
 
 // =====================
 // 获取b站弹幕
@@ -32,35 +41,67 @@ export default class BilibiliSource extends BaseSource {
   // 解析 b23.tv 短链接
   async resolveB23Link(shortUrl) {
     let timeoutId;
+    // b23.tv 解析的入参与跳转目标都限定 B 站域名族，防止短链接被用作内网跳板
+    const isBilibiliHost = (u) => {
+      try {
+        const host = new URL(u).hostname.toLowerCase();
+        return host === 'b23.tv' || host === 'bilibili.com'
+          || host.endsWith('.b23.tv') || host.endsWith('.bilibili.com');
+      } catch {
+        return false;
+      }
+    };
+    if (!isBilibiliHost(shortUrl)) {
+      log("error", `[bilibili] b23.tv 解析入参不是 B 站域名，已拒绝: ${shortUrl}`);
+      return shortUrl;
+    }
     try {
-      log("info", `[Bilibili] 正在解析 b23.tv 短链接: ${shortUrl}`);
+      log("info", `[bilibili] 正在解析 b23.tv 短链接: ${shortUrl}`);
 
       // b23.tv 第一跳会在 Location 中给出真实 B 站地址。
       // 只读取第一跳，避免继续访问最终页面时被 B 站页面风控返回 412。
       const timeout = parseInt(globals.vodRequestTimeout || '5000', 10) || 5000;
-      const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), timeout);
-      const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
-      const response = await fetchFn(shortUrl, {
-        method: 'GET',
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-        },
-        signal: controller.signal,
-        redirect: 'manual'
-      });
-
-      const location = response.headers?.get?.('location') || response.headers?.get?.('Location');
-      const finalUrl = location ? new URL(location, shortUrl).toString() : response.url;
+      let location;
+      let responseUrl;
+      if (globalThis.__FORWARD_WIDGET__ === true) {
+        const response = await httpGet(shortUrl, {
+          headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36' },
+          timeout,
+          allow_redirects: false,
+          validStatusCodes: [301, 302, 303, 307, 308],
+        });
+        location = response.headers?.get?.('location') || response.headers?.get?.('Location')
+          || response.headers?.location || response.headers?.Location;
+        responseUrl = response.finalUrl || response.url;
+      } else {
+        const controller = new AbortController();
+        timeoutId = setTimeout(() => controller.abort(), timeout);
+        const fetchFn = typeof fetch === 'function' ? fetch : (await import('node-fetch')).default;
+        const response = await fetchFn(shortUrl, {
+          method: 'GET',
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+          },
+          signal: controller.signal,
+          redirect: 'manual'
+        });
+        location = response.headers?.get?.('location') || response.headers?.get?.('Location');
+        responseUrl = response.url;
+      }
+      const finalUrl = location ? new URL(location, shortUrl).toString() : responseUrl;
       if (finalUrl && finalUrl !== shortUrl) {
-        log("info", `[Bilibili] b23.tv 短链接已解析为: ${finalUrl}`);
+        if (!isBilibiliHost(finalUrl)) {
+          log("error", `[bilibili] b23.tv 跳转目标不是 B 站域名，已拒绝: ${finalUrl}`);
+          return shortUrl;
+        }
+        log("info", `[bilibili] b23.tv 短链接已解析为: ${finalUrl}`);
         return finalUrl;
       }
 
-      log("error", "[Bilibili] 无法解析 b23.tv 短链接");
+      log("error", "[bilibili] 无法解析 b23.tv 短链接");
       return shortUrl; // 如果解析失败，返回原 URL
     } catch (error) {
-      log("error", "[Bilibili] 解析 b23.tv 短链接失败:", error);
+      log("error", "[bilibili] 解析 b23.tv 短链接失败:", error);
       return shortUrl; // 如果出错，返回原 URL
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
@@ -78,7 +119,7 @@ export default class BilibiliSource extends BaseSource {
       return cache.key;
     }
 
-    log("info", "[Bilibili] WBI mixin key 已过期或不存在，正在获取新的...");
+    log("info", "[bilibili] WBI mixin key 已过期或不存在，正在获取新的...");
 
     try {
       const navResp = await httpGet("https://api.bilibili.com/x/web-interface/nav", {
@@ -92,7 +133,7 @@ export default class BilibiliSource extends BaseSource {
       const data = typeof navResp.data === "string" ? JSON.parse(navResp.data) : navResp.data;
 
       if (data.code !== 0) {
-        log("error", "[Bilibili] 获取 WBI 密钥失败:", data.message);
+        log("error", "[bilibili] 获取 WBI 密钥失败:", data.message);
         return "dba4a5925b345b4598b7452c75070bca"; // Fallback
       }
 
@@ -111,10 +152,10 @@ export default class BilibiliSource extends BaseSource {
       cache.key = mixinKey;
       cache.timestamp = now;
 
-      log("info", "[Bilibili] 成功获取新的 WBI mixin key");
+      log("info", "[bilibili] 成功获取新的 WBI mixin key");
       return mixinKey;
     } catch (error) {
-      log("error", "[Bilibili] 获取 WBI 密钥失败:", error.message);
+      log("error", "[bilibili] 获取 WBI 密钥失败:", error.message);
       return "dba4a5925b345b4598b7452c75070bca"; // Fallback
     }
   }
@@ -146,7 +187,7 @@ export default class BilibiliSource extends BaseSource {
    */
   async _searchByType(keyword, searchType, mixinKey) {
     try {
-      log("info", `[Bilibili] 搜索类型 '${searchType}'，关键词 '${keyword}'`);
+      log("info", `[bilibili] 搜索类型 '${searchType}'，关键词 '${keyword}'`);
 
       const searchParams = { keyword, search_type: searchType };
       const signedParams = this._getWbiSignedParams(searchParams, mixinKey);
@@ -168,7 +209,7 @@ export default class BilibiliSource extends BaseSource {
       const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
 
       if (data.code !== 0 || !data.data?.result) {
-        log("info", `[Bilibili] 类型 '${searchType}' 无结果 (Code: ${data.code})`);
+        log("info", `[bilibili] 类型 '${searchType}' 无结果 (Code: ${data.code})`);
         return [];
       }
 
@@ -226,10 +267,10 @@ export default class BilibiliSource extends BaseSource {
         results.push(resultItem);
       }
 
-      log("info", `[Bilibili] 类型 '${searchType}' 找到 ${results.length} 个结果`);
+      log("info", `[bilibili] 类型 '${searchType}' 找到 ${results.length} 个结果`);
       return results;
     } catch (error) {
-      log("error", `[Bilibili] 搜索类型 '${searchType}' 失败:`, error.message);
+      log("error", `[bilibili] 搜索类型 '${searchType}' 失败:`, error.message);
       return [];
     }
   }
@@ -281,7 +322,7 @@ export default class BilibiliSource extends BaseSource {
       localMatches = await searchBangumiData(keyword, [
         'bilibili', 'bilibili_hk_mo_tw', 'bilibili_hk_mo', 'bilibili_tw'
       ]);
-      log("info", `[Bilibili] Bangumi-Data 本地命中 ${localMatches.length} 条数据（检索词：${keyword}）`);
+      log("info", `[bilibili] Bangumi-Data 本地命中 ${localMatches.length} 条数据（检索词：${keyword}）`);
     }
 
     // 筛选出港澳台相关的本地匹配项
@@ -290,7 +331,7 @@ export default class BilibiliSource extends BaseSource {
     );
 
     try {
-      log("info", `[Bilibili] 开始搜索: ${keyword}`);
+      log("info", `[bilibili] 开始搜索: ${keyword}`);
       const mixinKey = await this._getWbiMixinKey();
 
       // 执行并行网络搜索任务
@@ -299,7 +340,7 @@ export default class BilibiliSource extends BaseSource {
 
       let t3 = Promise.resolve([]);
       if (this._hasBilibiliProxy()) {
-        log("info", `[Bilibili] 检测到代理配置，启用港澳台并行搜索`);
+        log("info", `[bilibili] 检测到代理配置，启用港澳台并行搜索`);
         // 如果本地存在港澳台数据，则完全代替海外番剧搜索请求(Type 7)
         t3 = this._searchOversea(keyword, localOverseas.length > 0);
       }
@@ -332,7 +373,7 @@ export default class BilibiliSource extends BaseSource {
             item.isLocalPriority = true;
 
             consumedLocalMdIds.add(`md${matchedLocal.siteId}`);
-            log("info", `[Bilibili] 网络结果 [${item.title}] 成功对齐本地 Bangumi-Data 数据`);
+            log("info", `[bilibili] 网络结果 [${item.title}] 成功对齐本地 Bangumi-Data 数据`);
         }
 
         const idKey = item.mediaId || (item.season_id ? `ss${item.season_id}` : null);
@@ -350,7 +391,7 @@ export default class BilibiliSource extends BaseSource {
           const missingWithoutSeason = missingLocalMatches.filter(m => !m.season_id);
 
           if (missingWithSeason.length > 0) {
-              log("info", `[Bilibili] 从本地 Bangumi-Data 补充 ${missingWithSeason.length} 条缺漏记录并请求详情....（包含 season_id ）`);
+              log("info", `[bilibili] 从本地 Bangumi-Data 补充 ${missingWithSeason.length} 条缺漏记录并请求详情....（包含 season_id ）`);
 
               for (const m of missingWithSeason) {
                   const displayTitle = m.titles.find(t => t && t.includes(keyword)) || m.titles[1] || m.title;
@@ -380,7 +421,7 @@ export default class BilibiliSource extends BaseSource {
 
           // 无 season_id 的条目回退到原流程：请求详情接口完成 md → season_id 转换
           if (missingWithoutSeason.length > 0) {
-              log("info", `[Bilibili] 从本地 Bangumi-Data 补充 ${missingWithoutSeason.length} 条缺漏记录并请求详情...`);
+              log("info", `[bilibili] 从本地 Bangumi-Data 补充 ${missingWithoutSeason.length} 条缺漏记录并请求详情...`);
 
               const missingPromises = missingWithoutSeason.map(async (m) => {
                   const mediaInfo = await this._resolveMediaInfo(m.siteId);
@@ -416,11 +457,11 @@ export default class BilibiliSource extends BaseSource {
           }
       }
 
-      log("info", `[Bilibili] 搜索完成，找到 ${finalResults.length} 个有效结果`);
+      log("info", `[bilibili] 搜索完成，找到 ${finalResults.length} 个有效结果`);
       return finalResults;
 
     } catch (error) {
-      log("error", "[Bilibili] 搜索出错:", error.message);
+      log("error", "[bilibili] 搜索出错:", error.message);
       return [];
     }
   }
@@ -442,13 +483,31 @@ export default class BilibiliSource extends BaseSource {
         };
       }
     } catch (e) {
-      log("error", `[Bilibili] 获取媒体信息失败 (md${mediaId}):`, e.message);
+      log("error", `[bilibili] 获取媒体信息失败 (md${mediaId}):`, e.message);
     }
     return { seasonId: null, cover: "" };
   }
 
   /**
+   * 按集号升序排列分集：集号全部可提取时按集号排序，否则按备用比较器排列
+   * @param {Array} episodes - 分集数组
+   * @param {Function} getNumber - 取集号来源的函数
+   * @param {Function|null} fallback - 集号无法提取时的备用比较器
+   */
+  _sortEpisodesByNumber(episodes, getNumber, fallback = null) {
+    const numbers = episodes.map(getNumber);
+    if (numbers.every(number => number !== null)) {
+      episodes.forEach((episode, i) => episode._sortKey = numbers[i]);
+      episodes.sort((a, b) => a._sortKey - b._sortKey);
+    } else if (fallback) {
+      episodes.sort(fallback);
+    }
+  }
+
+  /**
    * 获取番剧分集列表
+   * @param {string|number} seasonId - B站 season_id
+   * @returns {Promise<Array>}
    */
   async _getPgcEpisodes(seasonId) {
     let rawEpisodes = [];
@@ -475,6 +534,10 @@ export default class BilibiliSource extends BaseSource {
                 rawEpisodes = data.result.main_section?.episodes || data.result.episodes || [];
                 // 从详情接口提取番剧主封面，供搜索结果未提供 imageUrl 时使用
                 if (data.result.cover) rawEpisodes._cover = data.result.cover;
+                // 季标题带配音版本标注（如「假面骑士ZZZ（中配）」），供标题标注与版本辨识使用
+                if (data.result.title) rawEpisodes._seasonTitle = data.result.title;
+                // 同 tv id 下的兄弟季，用于识别同一作品的原声季与配音季
+                if (Array.isArray(data.result.seasons)) rawEpisodes._seasons = data.result.seasons;
                 if (rawEpisodes.length > 0) break;
             }
         } catch(e) {
@@ -483,11 +546,24 @@ export default class BilibiliSource extends BaseSource {
     }
 
     if (rawEpisodes.length === 0) {
-        log("error", `[Bilibili] 获取番剧分集失败 (season_id=${seasonId}): 所有接口均无数据`);
+        log("error", `[bilibili] 获取番剧分集失败 (season_id=${seasonId}): 所有接口均无数据`);
         return [];
     }
 
-    const episodes = rawEpisodes.map((ep, index) => {
+    // 预告集与正片共用集号：B 站用 badge 标注预告；badge 缺失时要求 section_type 为 1 且标题为
+    // 「第N集预告」这类形态，正片标题以「预告」结尾（如「来自杀手的预告」）不会被排除
+    const isPreviewEpisode = ep => {
+      if (ep.badge === '预告') return true;
+      if (ep.section_type !== 1) return false;
+      const title = String(ep.show_title || ep.title || '').trim();
+      return title === '预告' || /^(?:第\s*)?\d+\s*[集话話期]?\s*预告$/.test(title);
+    };
+    const playableEpisodes = rawEpisodes.filter(ep => !isPreviewEpisode(ep));
+    if (playableEpisodes.length > 0 && playableEpisodes.length < rawEpisodes.length) {
+      log("info", `[bilibili] 去掉 ${rawEpisodes.length - playableEpisodes.length} 个预告集`);
+    }
+
+    const episodes = (playableEpisodes.length > 0 ? playableEpisodes : rawEpisodes).map((ep, index) => {
         let displayTitle = "";
 
         if (ep.show_title) {
@@ -509,10 +585,16 @@ export default class BilibiliSource extends BaseSource {
         };
     });
 
-    // 将详情接口封面转移到返回数组（.map() 产生新数组，不会继承原数组属性）
-    if (rawEpisodes._cover) episodes._cover = rawEpisodes._cover;
+    // 详情接口的分集顺序与底层主键 ep_id 均可能与集号不一致（ep_id 常随集号递减）；
+    // 优先按标题中的集号升序，任一集无法提取集号时保持接口返回顺序
+    this._sortEpisodesByNumber(episodes, episode => extractEpisodeNumberFromTitle(episode.title));
 
-    log("info", `[Bilibili] 获取到 ${episodes.length} 个番剧分集`);
+    // 将详情接口封面、季标题与兄弟季列表转移到返回数组（.map() 产生新数组，不会继承原数组属性）
+    if (rawEpisodes._cover) episodes._cover = rawEpisodes._cover;
+    if (rawEpisodes._seasonTitle) episodes._seasonTitle = rawEpisodes._seasonTitle;
+    if (rawEpisodes._seasons) episodes._seasons = rawEpisodes._seasons;
+
+    log("info", `[bilibili] 获取到 ${episodes.length} 个番剧分集`);
     return episodes;
   }
 
@@ -534,14 +616,14 @@ export default class BilibiliSource extends BaseSource {
       const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
 
       if (data.code !== 0 || !data.data) {
-        log("error", `[Bilibili] 获取视频分集失败 (bvid=${bvid}):`, data.message);
+        log("error", `[bilibili] 获取视频分集失败 (bvid=${bvid}):`, data.message);
         return [];
       }
 
       const pages = data.data.pages || [];
 
       if (pages.length === 0) {
-        log("info", `[Bilibili] 视频 bvid=${bvid} 无分集数据`);
+        log("info", `[bilibili] 视频 bvid=${bvid} 无分集数据`);
         return [];
       }
 
@@ -552,10 +634,10 @@ export default class BilibiliSource extends BaseSource {
         link: `https://www.bilibili.com/video/${bvid}?p=${page.page}`
       }));
 
-      log("info", `[Bilibili] 获取到 ${episodes.length} 个视频分集`);
+      log("info", `[bilibili] 获取到 ${episodes.length} 个视频分集`);
       return episodes;
     } catch (error) {
-      log("error", `[Bilibili] 获取视频分集出错 (bvid=${bvid}):`, error.message);
+      log("error", `[bilibili] 获取视频分集出错 (bvid=${bvid}):`, error.message);
       return [];
     }
   }
@@ -580,7 +662,7 @@ export default class BilibiliSource extends BaseSource {
       return await this._getUgcEpisodes(bvid);
     }
 
-    log("error", `[Bilibili] 不支持的 ID 格式: ${id}`);
+    log("error", `[bilibili] 不支持的 ID 格式: ${id}`);
     return [];
   }
 
@@ -597,7 +679,7 @@ export default class BilibiliSource extends BaseSource {
 
     // 添加错误处理，确保sourceAnimes是数组
     if (!sourceAnimes || !Array.isArray(sourceAnimes)) {
-      log("error", "[Bilibili] sourceAnimes is not a valid array");
+      log("error", "[bilibili] sourceAnimes is not a valid array");
       return [];
     }
 
@@ -618,11 +700,19 @@ export default class BilibiliSource extends BaseSource {
 
     // 基础标题与季度匹配过滤
     // 港澳台资源不做严格标题匹配，其他资源根据当前标题或别名池（已包含原标题和 org_title）验证查询匹配度
-    let filteredAnimes = sourceAnimes.filter(anime => 
-        anime.isOversea || 
-        titleMatches(anime.title, queryTitle, querySeason) || 
-        (anime.aliases && anime.aliases.some(alias => titleMatches(alias, queryTitle, querySeason)))
-    );
+    let filteredAnimes = sourceAnimes.filter(anime => {
+        if (anime.isOversea) {
+            // 直接放行也是一种判定结果，登记后接口详情才能解释该候选为何被保留
+            recordTitleDecision({
+                ...titleDecisionMeta(),
+                group: anime.title, value: anime.title, source: 'bilibili', query: queryTitle,
+                matched: true, reason: '港澳台资源不做标题匹配，直接保留',
+            });
+            return true;
+        }
+        return titleMatches(anime.title, queryTitle, querySeason, false, 0.8, anime.title)
+            || (anime.aliases && anime.aliases.some(alias => titleMatches(alias, queryTitle, querySeason, false, 0.8, anime.title)));
+    });
 
     // 提取搜索词中的明确季度信息或使用传入的季度参数
     const resolvedQuerySeason = querySeason !== null ? querySeason : getExplicitSeasonNumber(queryTitle);
@@ -638,7 +728,7 @@ export default class BilibiliSource extends BaseSource {
       // 如果已命中目标，减少详情请求量
       if (seasonFiltered.length > 0) {
         filteredAnimes = seasonFiltered;
-        log("info", `[Bilibili] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
+        log("info", `[bilibili] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
       }
     }
 
@@ -680,23 +770,22 @@ export default class BilibiliSource extends BaseSource {
              });
 
              // 优先从 index_title 提取集号排序，任一无法提取则退回到 ep_id 排序
-             const sortKeys = links.map(l => extractEpisodeNumberFromTitle(l.name));
-             if (sortKeys.every(k => k !== null)) {
-               links.forEach((l, i) => l._sortKey = sortKeys[i]);
-               links.sort((a, b) => a._sortKey - b._sortKey);
-             } else {
-               links.sort((a, b) => a._id - b._id);
-             }
+             this._sortEpisodesByNumber(links, link => extractEpisodeNumberFromTitle(link.name), (a, b) => a._id - b._id);
 
-             log("info", `[Bilibili] 直接使用搜索结果中的 ${links.length} 集分集`);
+             log("info", `[bilibili] 直接使用搜索结果中的 ${links.length} 集分集`);
           } else {
              const eps = await this.getEpisodes(anime.mediaId);
              if (eps.length === 0) {
-               log("info", `[Bilibili] ${anime.title} 无分集，跳过`);
+               log("info", `[bilibili] ${anime.title} 无分集，跳过`);
                return;
              }
              // 使用详情接口返回的番剧主封面填充搜索结果未提供的 imageUrl
              if (eps._cover) anime.imageUrl = eps._cover;
+             // 豆瓣链路的条目用季标题补配音版本标注，并保留兄弟季供另一配音季参与候选
+             if (anime.fromDouban) {
+               if (eps._seasonTitle) anime._seasonLabelSource = eps._seasonTitle;
+               if (eps._seasons?.length) anime._seasonSiblings = eps._seasons;
+             }
              links = eps.map((ep, index) => {
                 let linkUrl = ep.link + `?season_id=${anime.mediaId.substring(2)}`;
                 // 传递区域标记
@@ -704,26 +793,25 @@ export default class BilibiliSource extends BaseSource {
                 return {
                     name: `${index + 1}`,
                     url: linkUrl,
-                    title: `【bilibili1】 ${ep.title}`,
-                    _id: parseInt(ep.id, 10) || 0
+                    title: `【bilibili1】 ${ep.title}`
                 };
              });
-
-             // 依据底层数据主键 ep_id 进行时间序列升序排列
-             links.sort((a, b) => a._id - b._id);
+             // 分集顺序沿用 _getPgcEpisodes 按集号排好的顺序
           }
 
           if (links.length === 0) return;
 
           const numericAnimeId = convertToAsciiSum(anime.mediaId);
 
-          // 优先使用tmdb智能标题替换的标题，否则对原标题进行繁转简处理
-          const displayTitle = anime._displayTitle || simplized(anime.title);
+          // 优先使用tmdb智能标题替换的标题，否则对原标题进行繁转简处理；豆瓣链路的条目补配音版本标注
+          const displayTitle = anime.fromDouban && anime._seasonLabelSource
+            ? withDubVersionLabel(anime._displayTitle || simplized(anime.title), anime._seasonLabelSource)
+            : anime._displayTitle || simplized(anime.title);
 
           const transformedAnime = {
             animeId: numericAnimeId,
             bangumiId: anime.mediaId,
-            animeTitle: `${displayTitle}(${anime.year || 'N/A'})【${anime.type}】from bilibili`,
+            animeTitle: `${formatDubVersionTitle(displayTitle)}(${anime.year || 'N/A'})【${anime.type}】from bilibili`,
             type: anime.type,
             typeDescription: anime.type,
             imageUrl: anime.imageUrl,
@@ -738,11 +826,43 @@ export default class BilibiliSource extends BaseSource {
           tmpAnimes.push(transformedAnime);
           addAnime({ ...transformedAnime, links }, detailStore);
 
+          // 豆瓣链路的 vendor 可能指向配音季，同一作品的另一配音季一并作为候选，使两个版本都可选
+          if (anime.fromDouban && anime._seasonSiblings?.length && anime._seasonLabelSource) {
+            const selfSeasonId = String(anime.mediaId).replace(/^ss/, '');
+            // 兄弟季的 season_title 与季详情的完整标题不同（「ZZZ(中配)」对「假面骑士ZZZ（中配）」），
+            // 版本比对取当前季在兄弟季列表中的季名，去标注后与其它季名比较
+            const selfSeason = anime._seasonSiblings.find(item => String(item.season_id) === selfSeasonId);
+            const selfSeasonTitle = selfSeason?.season_title || anime._seasonLabelSource;
+            const sibling = anime._seasonSiblings.find(item => String(item.season_id) !== selfSeasonId
+              && sameTitleExceptDubVersion(item.season_title, selfSeasonTitle));
+            if (sibling) {
+              const siblingEps = await this.getEpisodes(`ss${sibling.season_id}`);
+              if (siblingEps.length > 0) {
+                const siblingLinks = siblingEps.map((ep, index) => ({
+                  name: String(index + 1),
+                  url: `${ep.link}?season_id=${sibling.season_id}`,
+                  title: `【bilibili1】 ${ep.title}`
+                }));
+                const siblingAnime = {
+                  ...transformedAnime,
+                  animeId: convertToAsciiSum(`ss${sibling.season_id}`),
+                  bangumiId: `ss${sibling.season_id}`,
+                  // 兄弟季的季名常为系列简称（「ZZZ」），标题以当前条目的去标注标题为基，再叠加该季自己的标注
+                  animeTitle: `${formatDubVersionTitle(withDubVersionLabel(stripDubVersionLabel(displayTitle), sibling.season_title))}(${anime.year || 'N/A'})【${anime.type}】from bilibili`,
+                  aliases: [anime.title, sibling.season_title].filter(Boolean),
+                  episodeCount: siblingLinks.length,
+                };
+                tmpAnimes.push(siblingAnime);
+                addAnime({ ...siblingAnime, links: siblingLinks }, detailStore);
+              }
+            }
+          }
+
           if (globals.animes.length > globals.MAX_ANIMES) {
             removeEarliestAnime();
           }
         } catch (error) {
-          log("error", `[Bilibili] 处理 ${anime.title} 失败:`, error.message);
+          log("error", `[bilibili] 处理 ${anime.title} 失败:`, error.message);
         }
       });
 
@@ -754,7 +874,7 @@ export default class BilibiliSource extends BaseSource {
 
   // 提取视频信息的公共方法
   async _extractVideoInfo(id) {
-    log("info", "[Bilibili] 提取B站视频信息...", id);
+    log("info", "[bilibili] 提取B站视频信息...", id);
 
     const api_video_info = "https://api.bilibili.com/x/web-interface/view";
     const api_epid_cid = "https://api.bilibili.com/pgc/view/web/season";
@@ -767,9 +887,9 @@ export default class BilibiliSource extends BaseSource {
     if (match) {
       path = match[2].split('/').filter(Boolean);  // 分割路径并去掉空字符串
       path.unshift("");
-      log("info", "[Bilibili] ", path);
+      log("info", "[bilibili] ", path);
     } else {
-      log("error", '[Bilibili] Invalid URL');
+      log("error", '[bilibili] Invalid URL');
       return null;
     }
 
@@ -792,7 +912,7 @@ export default class BilibiliSource extends BaseSource {
               }
             }
         }
-        log("info", `[Bilibili] p: ${p}`);
+        log("info", `[bilibili] p: ${p}`);
 
         let videoInfoUrl;
         if (id.includes("BV")) {
@@ -811,14 +931,14 @@ export default class BilibiliSource extends BaseSource {
 
         const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
         if (data.code !== 0) {
-          log("error", "[Bilibili] 获取普通投稿视频信息失败:", data.message);
+          log("error", "[bilibili] 获取普通投稿视频信息失败:", data.message);
           return null;
         }
 
-        duration = data.data.duration;
+        duration = data.data.pages[p - 1].duration;
         cid = data.data.pages[p - 1].cid;
       } catch (error) {
-        log("error", "[Bilibili] 请求普通投稿视频信息失败:", error);
+        log("error", "[bilibili] 请求普通投稿视频信息失败:", error);
         return null;
       }
 
@@ -862,22 +982,22 @@ export default class BilibiliSource extends BaseSource {
                     if (ep) { cid = ep.cid; aid = ep.aid; duration = ep.duration / 1000; title = ep.long_title; success = true; }
                 }
             } catch(e) {}
+        }
 
-            // 尝试 Section 接口 (直连回退)
-            if (!success) {
-                try {
-                    const res = await httpGet(`https://api.bilibili.com/pgc/web/season/section?season_id=${seasonId}`, { headers: { "User-Agent": "Mozilla/5.0", "Cookie": globals.bilibliCookie||"" } });
-                    const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-                    if (data.code === 0 && data.result?.main_section?.episodes) {
-                        const ep = data.result.main_section.episodes.find(e => e.id == epid);
-                        if (ep) { cid = ep.cid; aid = ep.aid; duration = ep.duration ? ep.duration / 1000 : 0; title = ep.long_title; success = true; }
-                    }
-                } catch(e) {}
-            }
+        // 尝试 Section 接口作为回退，直连不走代理，无代理时也能覆盖 Bangumi Data 补充的港澳台条目
+        if (!success && seasonId) {
+            try {
+                const res = await httpGet(`https://api.bilibili.com/pgc/web/season/section?season_id=${seasonId}`, { headers: { "User-Agent": "Mozilla/5.0", "Cookie": globals.bilibliCookie||"" } });
+                const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
+                if (data.code === 0 && data.result?.main_section?.episodes) {
+                    const ep = data.result.main_section.episodes.find(e => e.id == epid);
+                    if (ep) { cid = ep.cid; aid = ep.aid; duration = ep.duration ? ep.duration / 1000 : 0; title = ep.long_title; success = true; }
+                }
+            } catch(e) {}
         }
 
         if (!cid) {
-          log("error", "[Bilibili] 未找到匹配的番剧集信息");
+          log("error", "[bilibili] 未找到匹配的番剧集信息");
           return null;
         }
 
@@ -885,7 +1005,7 @@ export default class BilibiliSource extends BaseSource {
         if (!duration && duration !== 0) duration = 0;
 
       } catch (error) {
-        log("error", "[Bilibili] 请求番剧视频信息失败:", error);
+        log("error", "[bilibili] 请求番剧视频信息失败:", error);
         return null;
       }
 
@@ -895,7 +1015,7 @@ export default class BilibiliSource extends BaseSource {
         const ssid = path.slice(-1)[0].slice(2).split('?')[0]; // 移除可能的查询参数
         const ssInfoUrl = `${api_epid_cid}?season_id=${ssid}`;
 
-        log("info", `[Bilibili] 获取番剧信息: season_id=${ssid}`);
+        log("info", `[bilibili] 获取番剧信息: season_id=${ssid}`);
 
         const res = await httpGet(ssInfoUrl, {
           headers: {
@@ -906,13 +1026,13 @@ export default class BilibiliSource extends BaseSource {
 
         const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
         if (data.code !== 0) {
-          log("error", "[Bilibili] 获取番剧视频信息失败:", data.message);
+          log("error", "[bilibili] 获取番剧视频信息失败:", data.message);
           return null;
         }
 
         // 检查是否有episodes数据
         if (!data.result.episodes || data.result.episodes.length === 0) {
-          log("error", "[Bilibili] 番剧没有可用的集数");
+          log("error", "[bilibili] 番剧没有可用的集数");
           return null;
         }
 
@@ -922,25 +1042,25 @@ export default class BilibiliSource extends BaseSource {
         duration = firstEpisode.duration / 1000;
         title = firstEpisode.share_copy;
 
-        log("info", `[Bilibili] 使用第一集: ${title}, cid=${cid}`);
+        log("info", `[bilibili] 使用第一集: ${title}, cid=${cid}`);
 
       } catch (error) {
-        log("error", "[Bilibili] 请求番剧视频信息失败:", error);
+        log("error", "[bilibili] 请求番剧视频信息失败:", error);
         return null;
       }
 
     } else {
-      log("error", "[Bilibili] 不支持的B站视频网址，仅支持普通视频(av,bv)、剧集视频(ep,ss)");
+      log("error", "[bilibili] 不支持的B站视频网址，仅支持普通视频(av,bv)、剧集视频(ep,ss)");
       return null;
     }
 
-    log("info", `[Bilibili] 提取视频信息完成: cid=${cid}, aid=${aid}, duration=${duration}`);
+    log("info", `[bilibili] 提取视频信息完成: cid=${cid}, aid=${aid}, duration=${duration}`);
 
     return { cid, aid, duration, title };
   }
 
   async getEpisodeDanmu(id) {
-    log("info", "[Bilibili] 开始从本地请求B站弹幕...", id);
+    log("info", "[bilibili] 开始从本地请求B站弹幕...", id);
 
     // 获取弹幕分段数据
     const segmentResult = await this.getEpisodeDanmuSegments(id);
@@ -949,7 +1069,7 @@ export default class BilibiliSource extends BaseSource {
     }
 
     const segmentList = segmentResult.segmentList;
-    log("info", `[Bilibili] 弹幕分段数量: ${segmentList.length}`);
+    log("info", `[bilibili] 弹幕分段数量: ${segmentList.length}`);
 
     // 分批并发请求，防止请求过多
     const BATCH_SIZE = 6;
@@ -967,7 +1087,7 @@ export default class BilibiliSource extends BaseSource {
                 contents.push(...res.value);
             } else {
                 // 请求失败视为视频结束（熔断机制）
-                log("info", "[Bilibili] 捕获到分段请求出错，说明请求完毕，停止后续请求");
+                log("info", "[bilibili] 捕获到分段请求出错，说明请求完毕，停止后续请求");
                 stop = true;
             }
         }
@@ -982,7 +1102,7 @@ export default class BilibiliSource extends BaseSource {
    * 对于合并分P，将其拆解为标准分段任务队列并注入时间轴平移元数据
    */
   async getEpisodeDanmuSegments(id) {
-    log("info", "[Bilibili] 获取B站弹幕分段列表...", id);
+    log("info", "[bilibili] 获取B站弹幕分段列表...", id);
 
     // 解析合并分P请求，直接转化为标准分段列表返回，由后续并发池统一处理
     if (typeof id === 'string' && id.includes('/combine?')) {
@@ -1036,16 +1156,16 @@ export default class BilibiliSource extends BaseSource {
     }
 
     const { cid, aid, duration } = videoInfo;
-    log("info", `[Bilibili] 视频信息: cid=${cid}, aid=${aid}, duration=${duration}`);
+    log("info", `[bilibili] 视频信息: cid=${cid}, aid=${aid}, duration=${duration}`);
 
     // [提示] 无时长时的默认分段策略提示
     if (duration <= 0) {
-        log("info", "[Bilibili] 未获取到精准时长，使用预设 36 分段");
+        log("info", "[bilibili] 未获取到精准时长，使用预设 36 分段");
     }
 
     // 计算视频的分片数量
     const maxLen = (duration > 0) ? Math.ceil(duration / 360) : 36;
-    log("info", `[Bilibili] maxLen: ${maxLen}`);
+    log("info", `[bilibili] maxLen: ${maxLen}`);
 
     const segmentList = [];
     for (let i = 0; i < maxLen; i += 1) {
@@ -1093,7 +1213,25 @@ export default class BilibiliSource extends BaseSource {
       // 处理响应数据并返回 contents 格式的弹幕
       let contents = [];
       if (response && response.data) {
-        contents = parseDanmakuBase64(response.data);
+        let parsed = null;
+        try {
+          parsed = await importSourceDanAny('dan_any.adapter.bili-pb', base64ToBytes(response.data), {
+            extractLikes: true,
+            preserveGradient: true,
+            rawRecordMapper: ({ record, positionMs, mode, color, text, like, colorV2 }) => ({
+              id: record.id,
+              progress: positionMs,
+              mode,
+              color,
+              content: text,
+              like_num: like ?? 0,
+              ...(colorV2 ? { color_v2: colorV2 } : {}),
+            }),
+          });
+        } catch (error) {
+          log("warn", `[bilibili] dan-any bili-pb 解析失败，回退内置解析: ${error?.message || error}`);
+        }
+        contents = parsed ?? parseDanmakuBase64(response.data);
       }
 
       // 读取 URL Hash 中注入的元数据，就地执行区间截取与无缝时间轴拼接
@@ -1135,9 +1273,6 @@ export default class BilibiliSource extends BaseSource {
 
   formatComments(comments) {
     return comments.map(c => {
-        if (globals.danmuSimplifiedTraditional === 'simplified') {
-            if (c.m) c.m = simplized(c.m);
-        }
         c.like = c.like_num;
         return c;
     });
@@ -1176,7 +1311,7 @@ export default class BilibiliSource extends BaseSource {
 
     // 1. 尝试 App 接口
     if (akMatch) {
-        log("info", `[Bilibili-Proxy][${label}] 检测到 Access Key，启用 APP 端接口模式 (Type: ${appType})...`);
+        log("info", `[bilibili][${label}] 检测到 Access Key，启用 APP 端接口模式 (Type: ${appType})...`);
         try {
             const params = { keyword, type: appType, area: 'tw', mobi_app: 'android', platform: 'android', build: '8140200', ts: Math.floor(Date.now()/1000), appkey: BilibiliSource.APP_KEY, access_key: akMatch[1], disable_rcmd: 1 };
             const qs = Object.keys(params).sort().map(k => `${k}=${this._javaUrlEncode(String(params[k]))}`).join('&');
@@ -1205,14 +1340,14 @@ export default class BilibiliSource extends BaseSource {
                         isOversea: true
                     })).filter(i => i.mediaId);
             }
-            if (data && data.code !== 0) log("warn", `[Bilibili-Proxy] App 接口返回错误 Code ${data.code}: ${data.message}`);
+            if (data && data.code !== 0) log("warn", `[bilibili] App 接口返回错误 Code ${data.code}: ${data.message}`);
         } catch(e) {
             if (e.name === 'AbortError') throw e;
-            log("error", `[Bilibili-Proxy] App 接口请求异常: ${e.message}`);
+            log("error", `[bilibili] App 接口请求异常: ${e.message}`);
         }
-        log("info", `[Bilibili-Proxy] App 接口请求失败，自动降级至 Web 接口...`);
+        log("info", `[bilibili] App 接口请求失败，自动降级至 Web 接口...`);
     } else {
-        log("info", `[Bilibili-Proxy][${label}] 未检测到 Access Key，启用 Web 端接口模式 (Type: ${webSearchType})...`);
+        log("info", `[bilibili][${label}] 未检测到 Access Key，启用 Web 端接口模式 (Type: ${webSearchType})...`);
     }
 
     // 2. Web 接口兜底
@@ -1230,7 +1365,7 @@ export default class BilibiliSource extends BaseSource {
         const data = typeof res.data==="string"?JSON.parse(res.data):res.data;
 
         if (data.code !== 0) {
-            log("warn", `[Bilibili-Proxy] Web 接口返回错误 Code ${data.code}: ${data.message}`);
+            log("warn", `[bilibili] Web 接口返回错误 Code ${data.code}: ${data.message}`);
             return [];
         }
         if(data.data?.result) {
@@ -1251,7 +1386,7 @@ export default class BilibiliSource extends BaseSource {
         }
     } catch(e) {
         if (e.name === 'AbortError') throw e;
-        log("error", `[Bilibili-Proxy] Web 接口请求异常: ${e.message}（如果是-500/-502说明只是风控）`);
+        log("error", `[bilibili] Web 接口请求异常: ${e.message}（如果是-500/-502说明只是风控）`);
     }
     return [];
   }
@@ -1321,7 +1456,7 @@ export default class BilibiliSource extends BaseSource {
     }, (chunk) => {
         if (trusted) return true;
         if (chunk.includes('"goto":"recommend_tips"') || chunk.includes('暂无搜索结果')) {
-            log("info", `[Bilibili-Proxy][${label}] 嗅探到无效数据，中断`); 
+            log("info", `[bilibili][${label}] 嗅探到无效数据，中断`);
             isNoResult = true; // 标记为无结果
             return false;
         }

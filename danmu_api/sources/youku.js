@@ -2,7 +2,7 @@ import BaseSource from './base.js';
 import { globals } from '../configs/globals.js';
 import { log } from "../utils/log-util.js";
 import { buildQueryString, httpGet, httpPost } from "../utils/http-util.js";
-import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
+import { printFirst200Chars, titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle, withDubVersionLabel, formatDubVersionTitle } from "../utils/common-util.js";
 import { md5, convertToAsciiSum } from "../utils/codec-util.js";
 import { generateValidStartDate } from "../utils/time-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
@@ -11,7 +11,51 @@ import { SegmentListResponse } from '../models/dandan-model.js';
 // =====================
 // 获取优酷弹幕
 // =====================
+
+/**
+ * 生成本地兜底 cna。
+ * 优酷弹幕接口只把 cna 当作请求体里的客户端标识（guid）回传，不校验其来源，
+ * mmstat 域名被广告过滤/私人 DNS 拦截时可用本地生成值代替（详见 getEpisodeDanmuSegments）。
+ */
+function generateLocalCna() {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = new Uint8Array(24);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  let cna = '';
+  for (const byte of bytes) {
+    cna += chars[byte % chars.length];
+  }
+  return cna;
+}
+
 export default class YoukuSource extends BaseSource {
+  constructor() {
+    super();
+    // mmstat 取 cna 失败后置为 true，后续请求直接复用本地 cna，避免每次都等待失败请求超时
+    this._useFallbackCna = false;
+    this._fallbackCna = null;
+  }
+
+  _getFallbackCna() {
+    if (!this._fallbackCna) {
+      this._fallbackCna = generateLocalCna();
+    }
+    return this._fallbackCna;
+  }
+
+  _emptySegmentList() {
+    return new SegmentListResponse({
+      "type": "youku",
+      "segmentList": []
+    });
+  }
+
   convertYoukuUrl(url) {
     // 使用正则表达式提取 vid 参数
     const vidMatch = url.match(/vid=([^&]+)/);
@@ -96,7 +140,7 @@ export default class YoukuSource extends BaseSource {
 
   async search(keyword) {
     try {
-      log("info", `[Youku] 开始搜索: ${keyword}`);
+      log("info", `[youku] 开始搜索: ${keyword}`);
 
       const encodedKeyword = encodeURIComponent(keyword);
       const encodedUA = encodeURIComponent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36");
@@ -111,14 +155,14 @@ export default class YoukuSource extends BaseSource {
       });
 
       if (!response || !response.data) {
-        log("info", "[Youku] 搜索响应为空");
+        log("info", "[youku] 搜索响应为空");
         return [];
       }
 
       const data = typeof response.data === "string" ? JSON.parse(response.data) : response.data;
 
       if (!data.pageComponentList) {
-        log("info", "[Youku] 搜索无结果");
+        log("info", "[youku] 搜索无结果");
         return [];
       }
 
@@ -131,25 +175,44 @@ export default class YoukuSource extends BaseSource {
         }
       }
 
-      log("info", `[Youku] 搜索找到 ${results.length} 个有效结果`);
+      log("info", `[youku] 搜索找到 ${results.length} 个有效结果`);
       return results;
 
     } catch (error) {
-      log("error", "[Youku] 搜索出错:", error.message);
+      log("error", "[youku] 搜索出错:", error.message);
       return [];
+    }
+  }
+
+  // 分集接口不返回剧名，剧集 show 详情标题带配音版本标注（如「假面骑士加布 中配版」）；
+  // 豆瓣链路的条目缺少版本标识，只有该链路会额外请求一次
+  async getShowName(showId) {
+    if (!showId) return null;
+    const url = `https://openapi.youku.com/v2/shows/show.json?client_id=53e6cc67237fc59a&package=com.huawei.hwvplayer.youku&show_id=${showId}`;
+    try {
+      const response = await httpGet(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+        }
+      });
+      const data = typeof response?.data === 'string' ? JSON.parse(response.data) : response?.data;
+      return data?.name || null;
+    } catch (error) {
+      log('error', '[youku] 获取剧集标题失败:', error.message);
+      return null;
     }
   }
 
   async getEpisodes(id) {
     try {
-      log("info", `[Youku] 获取分集列表: show_id=${id}`);
+      log("info", `[youku] 获取分集列表: show_id=${id}`);
 
       // 第一步：获取第一页以确定总数
       const pageSize = 100;
       const firstPage = await this._getEpisodesPage(id, 1, pageSize);
 
       if (!firstPage || !firstPage.videos || firstPage.videos.length === 0) {
-        log("info", "[Youku] 未找到分集信息");
+        log("info", "[youku] 未找到分集信息");
         return [];
       }
 
@@ -159,7 +222,7 @@ export default class YoukuSource extends BaseSource {
       // 第二步：如果有多页，并发获取剩余页面
       if (totalCount > pageSize) {
         const totalPages = Math.ceil(totalCount / pageSize);
-        log("info", `[Youku] 检测到 ${totalCount} 个分集，将并发请求 ${totalPages} 页`);
+        log("info", `[youku] 检测到 ${totalCount} 个分集，将并发请求 ${totalPages} 页`);
 
         const pagePromises = [];
         for (let page = 2; page <= totalPages; page++) {
@@ -172,18 +235,18 @@ export default class YoukuSource extends BaseSource {
           if (result.status === 'fulfilled' && result.value && result.value.videos) {
             allEpisodes.push(...result.value.videos);
           } else if (result.status === 'rejected') {
-            log("error", `[Youku] 获取分集页面 ${i + 2} 失败:`, result.reason);
+            log("error", `[youku] 获取分集页面 ${i + 2} 失败:`, result.reason);
           }
         }
 
-        log("info", `[Youku] 并发获取完成，共获取 ${allEpisodes.length} 个分集`);
+        log("info", `[youku] 并发获取完成，共获取 ${allEpisodes.length} 个分集`);
       }
 
-      log("info", `[Youku] 共获取 ${allEpisodes.length} 集`);
+      log("info", `[youku] 共获取 ${allEpisodes.length} 集`);
       return allEpisodes;
 
     } catch (error) {
-      log("error", "[Youku] 获取分集出错:", error.message);
+      log("error", "[youku] 获取分集出错:", error.message);
       return [];
     }
   }
@@ -218,7 +281,7 @@ export default class YoukuSource extends BaseSource {
 
     // 添加错误处理，确保sourceAnimes是数组
     if (!sourceAnimes || !Array.isArray(sourceAnimes)) {
-      log("error", "[Youku] sourceAnimes is not a valid array");
+      log("error", "[youku] sourceAnimes is not a valid array");
       return [];
     }
 
@@ -238,7 +301,7 @@ export default class YoukuSource extends BaseSource {
       // 如果已命中目标，减少详情请求量
       if (seasonFiltered.length > 0) {
         filteredAnimes = seasonFiltered;
-        log("info", `[Youku] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
+        log("info", `[youku] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
       }
     }
 
@@ -256,18 +319,22 @@ export default class YoukuSource extends BaseSource {
           for (const ep of formattedEps) {
             const fullUrl = ep.link || `https://v.youku.com/v_show/id_${ep.vid}.html`;
             links.push({
-              "name": ep.episodeIndex.toString(),
+              "name": (ep.displayNumber ?? ep.episodeIndex).toString(),
               "url": fullUrl,
               "title": `【youku】 ${ep.title}`
             });
           }
 
           if (links.length > 0) {
+            // 豆瓣链路的条目用剧集标题补配音版本标注，官方源条目标题来自平台搜索，不额外请求
+            const displayTitle = anime.fromDouban
+              ? withDubVersionLabel(anime.title, await this.getShowName(anime.mediaId))
+              : anime.title;
             const numericAnimeId = convertToAsciiSum(anime.mediaId);
             let transformedAnime = {
               animeId: numericAnimeId,
               bangumiId: anime.mediaId,
-              animeTitle: `${anime.title}(${anime.year || 'N/A'})【${anime.type}】from youku`,
+              animeTitle: `${formatDubVersionTitle(displayTitle)}(${anime.year || 'N/A'})【${anime.type}】from youku`,
               type: anime.type,
               typeDescription: anime.type,
               imageUrl: anime.imageUrl,
@@ -284,7 +351,7 @@ export default class YoukuSource extends BaseSource {
             if (globals.animes.length > globals.MAX_ANIMES) removeEarliestAnime();
           }
         } catch (error) {
-          log("error", `[Youku] Error processing anime: ${error.message}`);
+          log("error", `[youku] Error processing anime: ${error.message}`);
         }
       })
     );
@@ -305,12 +372,15 @@ export default class YoukuSource extends BaseSource {
     // 格式化分集标题
     const formattedEpisodes = filteredEpisodes.map((ep, index) => {
       const episodeIndex = index + 1;
-      const title = this._formatEpisodeTitle(ep, episodeIndex, mediaType);
+      const officialNumber = /^\d+$/.test(String(ep.seq ?? '')) && Number(ep.seq) > 0 ? Number(ep.seq) : null;
+      const title = this._formatEpisodeTitle(ep, episodeIndex, mediaType, officialNumber);
 
+      // 平台集号与数组索引分开保留：展示与集数比对用平台集号，排序仍用索引
       return {
         vid: ep.id,
         title: title,
         episodeIndex: episodeIndex,
+        displayNumber: officialNumber,
         link: ep.link
       };
     });
@@ -323,9 +393,10 @@ export default class YoukuSource extends BaseSource {
    * @param {Object} ep - 分集对象
    * @param {number} episodeIndex - 分集索引
    * @param {string} mediaType - 媒体类型
+   * @param {number|null} officialNumber - 平台标注的集号，跳过集数时与索引不同
    * @returns {string} 格式化后的标题
    */
-  _formatEpisodeTitle(ep, episodeIndex, mediaType) {
+  _formatEpisodeTitle(ep, episodeIndex, mediaType, officialNumber = null) {
     // 清理 displayName (移除日期前缀)
     let cleanDisplayName = ep.displayName || ep.title;
     const datePattern = /^(?:\d{2,4}-\d{2}-\d{2}|\d{2}-\d{2})\s*(?=(?:第\d+期))|^(?:\d{2,4}-\d{2}-\d{2}|\d{2}-\d{2})\s*:\s*/;
@@ -346,11 +417,11 @@ export default class YoukuSource extends BaseSource {
       }
     }
 
-    // 电视剧/动漫：使用 "第N集" 格式 + 原始标题
+    // 电视剧/动漫：优先用平台集号，跳过集数时数组索引会与官方编号错位
     if (/^第\d+集/.test(cleanDisplayName)) {
       return cleanDisplayName;
     } else {
-      return `第${episodeIndex}集 ${cleanDisplayName}`;
+      return `第${officialNumber ?? episodeIndex}集 ${cleanDisplayName}`;
     }
   }
 
@@ -391,7 +462,7 @@ export default class YoukuSource extends BaseSource {
   }
 
    async getEpisodeDanmu(id) {
-    log("info", "[Youku] 开始从本地请求优酷弹幕...", id);
+    log("info", "[youku] 开始从本地请求优酷弹幕...", id);
 
     if (!id) {
       return [];
@@ -399,12 +470,17 @@ export default class YoukuSource extends BaseSource {
 
     // 获取分片URL列表
     const segmentListResponse = await this.getEpisodeDanmuSegments(id);
-    const segmentList = segmentListResponse.segmentList;
+    const segmentList = segmentListResponse?.segmentList ?? [];
+
+    if (segmentList.length === 0) {
+      log("info", "[youku] 未获取到弹幕分片，返回空结果");
+      return [];
+    }
 
     let contents = [];
 
     // 并发限制（可通过环境变量 YOUKU_CONCURRENCY 配置，默认 8）
-    const concurrency = globals.youkuConcurrency;
+    const concurrency = Math.max(1, Number(globals.youkuConcurrency) || 8);
     const segments = [...segmentList];
 
     for (let i = 0; i < segments.length; i += concurrency) {
@@ -438,7 +514,7 @@ export default class YoukuSource extends BaseSource {
           }
         }
       } catch (e) {
-        log("error", "[Youku] 优酷分段批量请求失败:", e.message);
+        log("error", "[youku] 优酷分段批量请求失败:", e.message);
       }
     }
 
@@ -448,19 +524,21 @@ export default class YoukuSource extends BaseSource {
   }
 
   async getEpisodeDanmuSegments(id) {
-    log("info", "[Youku] 获取优酷弹幕分段列表...", id);
+    log("info", "[youku] 获取优酷弹幕分段列表...", id);
 
     if (!id) {
-      return new SegmentListResponse({
-        "type": "youku",
-        "segmentList": []
-      });
+      return this._emptySegmentList();
     }
 
     // 处理302场景
     // https://v.youku.com/video?vid=XNjQ4MTIwOTE2NA==&tpa=dW5pb25faWQ9MTAyMjEzXzEwMDAwNl8wMV8wMQ需要转成https://v.youku.com/v_show/id_XNjQ4MTIwOTE2NA==.html
     if (id.includes("youku.com/video?vid")) {
         id = this.convertYoukuUrl(id);
+    }
+
+    if (!id) {
+      log("error", "[youku] Invalid URL");
+      return this._emptySegmentList();
     }
 
     // 弹幕和视频信息 API 基础地址
@@ -475,14 +553,14 @@ export default class YoukuSource extends BaseSource {
     if (match) {
       path = match[2].split('/').filter(Boolean);  // 分割路径并去掉空字符串
       path.unshift("");
-      log("info", "[Youku]", path);
+      log("info", "[youku]", path);
     } else {
-      log("error", "[Youku] Invalid URL");
-      return [];
+      log("error", "[youku] Invalid URL");
+      return this._emptySegmentList();
     }
     const video_id = path[path.length - 1].split(".")[0].slice(3);
 
-    log("info", `[Youku] video_id: ${video_id}`);
+    log("info", `[youku] video_id: ${video_id}`);
 
     // 获取页面标题和视频时长
     let res;
@@ -496,36 +574,62 @@ export default class YoukuSource extends BaseSource {
         allow_redirects: false
       });
     } catch (error) {
-      log("error", "[Youku] 请求视频信息失败:", error);
-      return [];
+      log("error", "[youku] 请求视频信息失败:", error);
+      return this._emptySegmentList();
     }
 
-    const data = typeof res.data === "string" ? JSON.parse(res.data) : res.data;
-    const title = data.title;
-    const duration = data.duration;
-    log("info", `[Youku] 标题: ${title}, 时长: ${duration}`);
-
-    // 获取 cna 和 tk_enc
-    let cna, _m_h5_tk_enc, _m_h5_tk;
+    let data;
     try {
-      const cnaUrl = "https://log.mmstat.com/eg.js";
-      const tkEncUrl = "https://acs.youku.com/h5/mtop.com.youku.aplatform.weakget/1.0/?jsv=2.5.1&appKey=24679788";
-      const cnaRes = await httpGet(cnaUrl, {
-        headers: {
-          "Content-Type": "application/json",
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
-        },
-        allow_redirects: false
-      });
-      log("info", `[Youku] cnaRes: ${JSON.stringify(cnaRes)}`);
-      log("info", `[Youku] cnaRes.headers: ${JSON.stringify(cnaRes.headers)}`);
-      const etag = cnaRes.headers["etag"] || cnaRes.headers["Etag"];
-      log("info", `[Youku] etag: ${etag}`);
-      // const match = cnaRes.headers["set-cookie"].match(/cna=([^;]+)/);
-      // cna = match ? match[1] : null;
-      cna = etag.replace(/^"|"$/g, '');
-      log("info", `[Youku] cna: ${cna}`);
+      data = typeof res?.data === "string" ? JSON.parse(res.data) : res?.data;
+    } catch (error) {
+      log("error", "[youku] 视频信息解析失败:", error.message);
+      return this._emptySegmentList();
+    }
+    if (!data) {
+      log("error", "[youku] 视频信息为空");
+      return this._emptySegmentList();
+    }
+    const title = data.title;
+    const duration = Number(data.duration);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      log("error", `[youku] 视频时长无效: ${data.duration}`);
+      return this._emptySegmentList();
+    }
+    log("info", `[youku] 标题: ${title}, 时长: ${duration}`);
 
+    // 获取 cna：mmstat 域名常被广告过滤/私人 DNS 拦截，
+    // 首次失败后改用本地生成的等价格式 cna 兜底，之后不再请求该域名
+    let cna = null;
+    let _m_h5_tk_enc = null, _m_h5_tk = null;
+    if (this._useFallbackCna) {
+      cna = this._getFallbackCna();
+    } else {
+      try {
+        const cnaUrl = "https://log.mmstat.com/eg.js";
+        const cnaRes = await httpGet(cnaUrl, {
+          headers: {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/79.0.3945.88 Safari/537.36",
+          },
+          allow_redirects: false
+        });
+        const etag = cnaRes?.headers?.["etag"] || cnaRes?.headers?.["Etag"];
+        if (typeof etag === "string" && etag.trim()) {
+          cna = etag.replace(/^"|"$/g, '');
+        }
+      } catch (error) {
+        log("info", `[youku] 获取 cna 失败，切换本地生成值兜底: ${error.message}`);
+      }
+      if (!cna) {
+        this._useFallbackCna = true;
+        cna = this._getFallbackCna();
+        log("info", `[youku] 使用本地生成 cna 兜底: ${cna}`);
+      }
+    }
+
+    // 获取 tk_enc / _m_h5_tk（mtop 签名 token 由服务端下发，无法本地生成）
+    try {
+      const tkEncUrl = "https://acs.youku.com/h5/mtop.com.youku.aplatform.weakget/1.0/?jsv=2.5.1&appKey=24679788";
       let tkEncRes;
       while (!tkEncRes) {
         tkEncRes = await httpGet(tkEncUrl, {
@@ -536,10 +640,7 @@ export default class YoukuSource extends BaseSource {
           allow_redirects: false
         });
       }
-      log("info", `[Youku] tkEncRes: ${JSON.stringify(tkEncRes)}`);
-      log("info", `[Youku] tkEncRes.headers: ${JSON.stringify(tkEncRes.headers)}`);
-      const tkEncSetCookie = tkEncRes.headers["set-cookie"] || tkEncRes.headers["Set-Cookie"];
-      log("info", `[Youku] tkEncSetCookie: ${tkEncSetCookie}`);
+      const tkEncSetCookie = tkEncRes?.headers?.["set-cookie"] || tkEncRes?.headers?.["Set-Cookie"] || "";
 
       // 获取 _m_h5_tk_enc
       const tkEncMatch = tkEncSetCookie.match(/_m_h5_tk_enc=([^;]+)/);
@@ -549,11 +650,16 @@ export default class YoukuSource extends BaseSource {
       const tkH5Match = tkEncSetCookie.match(/_m_h5_tk=([^;]+)/);
       _m_h5_tk = tkH5Match ? tkH5Match[1] : null;
 
-      log("info", `[Youku] _m_h5_tk_enc: ${_m_h5_tk_enc}`);
-      log("info", `[Youku] _m_h5_tk: ${_m_h5_tk}`);
+      log("info", `[youku] _m_h5_tk_enc: ${_m_h5_tk_enc}`);
+      log("info", `[youku] _m_h5_tk: ${_m_h5_tk}`);
     } catch (error) {
-      log("error", "[Youku] 获取 cna 或 tk_enc 失败:", error);
-      return [];
+      log("error", "[youku] 获取 tk_enc 失败:", error);
+      return this._emptySegmentList();
+    }
+
+    if (!_m_h5_tk || !_m_h5_tk_enc) {
+      log("error", "[youku] 未获取到有效的 mtop token，跳过弹幕请求");
+      return this._emptySegmentList();
     }
 
     // 计算弹幕分段请求
@@ -634,7 +740,7 @@ export default class YoukuSource extends BaseSource {
 
       const queryString = buildQueryString(params);
       const url = `${api_danmaku}?${queryString}`;
-      log("info", `[Youku] piece_url: ${url}`);
+      log("info", `[youku] piece_url: ${url}`);
 
       return {
         "type": "youku",
@@ -660,7 +766,7 @@ export default class YoukuSource extends BaseSource {
   }
 
   async getEpisodeSegmentDanmu(segment) {
-    log("info", "[Youku] 开始从本地请求优酷分段弹幕...", segment.url);
+    log("info", "[youku] 开始从本地请求优酷分段弹幕...", segment.url);
 
     const response = await httpPost(segment.url, buildQueryString({ data: segment.data }), {
       headers: {
@@ -684,6 +790,14 @@ export default class YoukuSource extends BaseSource {
     return results;
   }
 
+  buildDanAnyPayload(comments) {
+    return {
+      adapterId: 'dan_any.adapter.youku-json',
+      payload: { data: { result: JSON.stringify({ data: { result: comments } }) } },
+      options: { platformTag: 'youku', extractLikes: true },
+    };
+  }
+
   formatComments(comments) {
     return comments.map(item => {
       const content = {
@@ -695,8 +809,13 @@ export default class YoukuSource extends BaseSource {
         uid: 0,
         content: "",
       };
-      content.timepoint = item.playat / 1000;
-      const prop = JSON.parse(item.propertis)
+      content.timepoint = Number(item.playat) / 1000 || 0;
+      let prop = null;
+      try {
+        prop = item.propertis ? JSON.parse(item.propertis) : null;
+      } catch (error) {
+        log("info", `[youku] 弹幕属性解析失败，已忽略颜色/位置: ${error.message}`);
+      }
       if (prop?.color) {
         content.color = typeof prop.color === 'string' 
           ? parseInt(prop.color, 10) 
@@ -708,7 +827,7 @@ export default class YoukuSource extends BaseSource {
         else if (pos === 2) content.ct = 4;
       }
       content.content = item.content;
-      content.like = item.extFields.voteUp;
+      content.like = item.extFields?.voteUp ?? 0;
       return content;
     });
   }

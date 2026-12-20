@@ -3,10 +3,10 @@ import { globals } from '../configs/globals.js';
 import { log } from "../utils/log-util.js";
 import { httpGet, httpPost } from "../utils/http-util.js";
 import { addAnime, removeEarliestAnime } from "../utils/cache-util.js";
-import { simplized } from "../utils/zh-util.js";
 import { SegmentListResponse } from '../models/dandan-model.js';
 import { titleMatches, getExplicitSeasonNumber, extractSeasonNumberFromAnimeTitle } from "../utils/common-util.js";
 import { searchBangumiData } from '../utils/bangumi-data-util.js';
+import { getCurrentMirrorBase, requestMirror } from '../utils/animeko-util.js';
 
 // =====================
 // 获取Animeko弹幕（https://github.com/open-ani/animeko）
@@ -82,7 +82,7 @@ export default class AnimekoSource extends BaseSource {
    */
   _getSubjectServerPriority() {
     const officialBase = "https://api.bgm.tv";
-    const mirrorBase = "https://api.bangumi.one";
+    const mirrorBase = getCurrentMirrorBase();
     // 获取可能被代理的官方 URL
     const proxyOfficialBase = this._applyProxyForSearch(officialBase);
 
@@ -109,13 +109,13 @@ export default class AnimekoSource extends BaseSource {
       return [
         ...animekoNodes,
         { type: 'V0', url: proxyOfficialBase },
-        { type: 'V0', url: mirrorBase }
+        { type: 'V0', url: mirrorBase, mirror: true }
       ];
     } else {
       // 常规直连：Animeko(V2) > 镜像(V0) > 官方(V0)
       return [
         ...animekoNodes,
-        { type: 'V0', url: mirrorBase },
+        { type: 'V0', url: mirrorBase, mirror: true },
         { type: 'V0', url: officialBase }
       ];
     }
@@ -146,7 +146,7 @@ export default class AnimekoSource extends BaseSource {
         // 1. 结构校验：确保 resp.data.data 存在且为数组
         if (!resp || !resp.data || !Array.isArray(resp.data.data)) {
           if (offset === 0) {
-             log("info", `[Animeko] Subject ${subjectId} 无剧集数据或响应异常`);
+             log("info", `[animeko] Subject ${subjectId} 无剧集数据或响应异常`);
           }
           break;
         }
@@ -163,7 +163,7 @@ export default class AnimekoSource extends BaseSource {
         
         // 打印进度日志
         if (currentBatch.length === limit) {
-           log("info", `[Animeko] ID:${subjectId} 正加载更多剧集 (当前已获: ${allEpisodes.length})`);
+           log("info", `[animeko] ID:${subjectId} 正加载更多剧集 (当前已获: ${allEpisodes.length})`);
         }
 
         // 4. 判断是否还有下一页
@@ -177,7 +177,7 @@ export default class AnimekoSource extends BaseSource {
 
         // 6. 安全熔断：防止API异常导致死循环
         if (offset > 1600) {
-            log("warn", `[Animeko] ID:${subjectId} 剧集数量超过安全限制(1600)，停止翻页`);
+            log("warn", `[animeko] ID:${subjectId} 剧集数量超过安全限制(1600)，停止翻页`);
             break;
         }
       }
@@ -185,13 +185,55 @@ export default class AnimekoSource extends BaseSource {
       return allEpisodes;
 
     } catch (error) {
-      log("error", "[Animeko] V0剧集获取异常:", {
+      log("error", "[animeko] V0剧集获取异常:", {
         message: error.message,
         id: subjectId,
         offset: offset
       });
       return [];
     }
+  }
+
+  /**
+   * 通过 V0 接口获取条目详情数据（剧集列表与关联条目）
+   * @param {string} serverUrl 节点地址
+   * @param {number} subjectId 条目 ID
+   * @returns {Promise<Object|null>} 归一化为 V2 格式的详情数据，无有效数据时返回 null
+   */
+  async _fetchV0SubjectData(serverUrl, subjectId) {
+    // 基础搜索流程已提供充足详情元数据，此处直接并发获取 V0 独立的剧集与关联端点数据，组装归一化为 V2 格式
+    const [episodesData, relationsResp] = await Promise.all([
+      this._fetchV0AllEpisodes(serverUrl, subjectId),
+      httpGet(`${serverUrl}/v0/subjects/${subjectId}/subjects`, { headers: this.headers, timeout: 3000 })
+        .catch(e => { log("warn", `[animeko] V0关联获取异常: ${e.message}`); return null; })
+    ]);
+
+    // 当至少有一个接口成功响应时，构建 V2 格式的基础数据对象
+    if (!((episodesData && episodesData.length > 0) || relationsResp)) {
+      return null;
+    }
+
+    const resultData = { id: subjectId };
+
+    // 组装并映射剧集数据至 V2 预期格式
+    if (episodesData && episodesData.length > 0) {
+      resultData.episodes = episodesData.map(ep => ({
+        episodeId: ep.id,
+        sort: ep.sort,
+        ep: ep.ep,
+        type: ep.type === 0 ? 'MAIN' : (ep.type === 1 ? 'SP' : String(ep.type)),
+        name: ep.name,
+        nameCn: ep.name_cn,
+        airdate: ep.airdate
+      }));
+    }
+
+    // 挂载关联数组数据 (后续 _extractRelations 已具备数组格式兼容能力)
+    if (relationsResp && relationsResp.data && Array.isArray(relationsResp.data)) {
+      resultData.relations = relationsResp.data;
+    }
+
+    return resultData;
   }
 
   /**
@@ -223,59 +265,45 @@ export default class AnimekoSource extends BaseSource {
 
     for (let i = 0; i < servers.length; i++) {
       const server = servers[(startIndex + i) % servers.length];
-      
+
       try {
         let resultData = null;
+        // 实际生效的节点地址，镜像节点切换域名后与队列中的地址可能不同
+        let resolvedUrl = server.url;
 
         if (server.type === 'V2') {
-          log("info", `[Animeko] 详情接口请求 V2 节点: ${server.url} (${subjectId})`);
-          const resp = await httpGet(`${server.url}/v2/subjects/${subjectId}`, { 
-            headers: this.headers, 
+          log("info", `[animeko] 详情接口请求 V2 节点: ${server.url} (${subjectId})`);
+          const resp = await httpGet(`${server.url}/v2/subjects/${subjectId}`, {
+            headers: this.headers,
             timeout: 3000 // 限制节点请求超时时间，加速故障节点跳过与轮询降级
           });
           if (resp && resp.data && resp.data.id) {
             resultData = resp.data;
           }
         } else if (server.type === 'V0') {
-          log("info", `[Animeko] 详情补全请求 V0 节点: ${server.url} (${subjectId})`);
-          
-          // 基础搜索流程已提供充足详情元数据，此处直接并发获取 V0 独立的剧集与关联端点数据，组装归一化为 V2 格式
-          const [episodesData, relationsResp] = await Promise.all([
-            this._fetchV0AllEpisodes(server.url, subjectId),
-            httpGet(`${server.url}/v0/subjects/${subjectId}/subjects`, { headers: this.headers, timeout: 3000 })
-              .catch(e => { log("warn", `[Animeko] V0关联获取异常: ${e.message}`); return null; })
-          ]);
+          if (server.mirror) {
+            // 镜像节点：当前域名不可用时经发布页获取备用域名重试
+            const mirrorResult = await requestMirror(async (base) => {
+              log("info", `[animeko] 详情补全请求镜像节点: ${base} (${subjectId})`);
+              return this._fetchV0SubjectData(base, subjectId);
+            });
 
-          // 当至少有一个接口成功响应时，构建 V2 格式的基础数据对象
-          if ((episodesData && episodesData.length > 0) || relationsResp) {
-            resultData = { id: subjectId };
-            
-            // 组装并映射剧集数据至 V2 预期格式
-            if (episodesData && episodesData.length > 0) {
-              resultData.episodes = episodesData.map(ep => ({
-                episodeId: ep.id,
-                sort: ep.sort,
-                ep: ep.ep,
-                type: ep.type === 0 ? 'MAIN' : (ep.type === 1 ? 'SP' : String(ep.type)),
-                name: ep.name,
-                nameCn: ep.name_cn,
-                airdate: ep.airdate
-              }));
+            if (mirrorResult) {
+              resultData = mirrorResult.result;
+              resolvedUrl = mirrorResult.base;
             }
-            
-            // 挂载关联数组数据 (后续 _extractRelations 已具备数组格式兼容能力)
-            if (relationsResp && relationsResp.data && Array.isArray(relationsResp.data)) {
-              resultData.relations = relationsResp.data;
-            }
+          } else {
+            log("info", `[animeko] 详情补全请求 V0 节点: ${server.url} (${subjectId})`);
+            resultData = await this._fetchV0SubjectData(server.url, subjectId);
           }
         }
 
         if (resultData) {
-          if (API_HEALTH.subject !== server.url) {
-            log("info", `[Animeko] 详情节点健康状态更新: ${API_HEALTH.subject} -> ${server.url}`);
-            API_HEALTH.subject = server.url;
+          if (API_HEALTH.subject !== resolvedUrl) {
+            log("info", `[animeko] 详情节点健康状态更新: ${API_HEALTH.subject} -> ${resolvedUrl}`);
+            API_HEALTH.subject = resolvedUrl;
           }
-          
+
           // 将成功获取的数据连同当前时间戳一并写入缓存
           SUBJECT_CACHE.set(subjectId, {
             data: resultData,
@@ -290,13 +318,19 @@ export default class AnimekoSource extends BaseSource {
 
           return resultData;
         }
-        log("warn", `[Animeko] 节点 ${server.url} 返回无效数据`);
+
+        // 镜像节点的候选域名由镜像工具逐个记录失败原因，此处仅汇总镜像节点整体不可用
+        if (server.mirror) {
+          log("warn", "[animeko] 镜像节点全部候选域名均未返回有效数据");
+        } else {
+          log("warn", `[animeko] 节点 ${server.url} 返回无效数据`);
+        }
       } catch (error) {
-        log("warn", `[Animeko] 节点请求失败: ${server.url} - ${error.message}`);
+        log("warn", `[animeko] 节点请求失败: ${server.url} - ${error.message}`);
       }
     }
 
-    log("warn", `[Animeko] 所有详情节点均失败，重置健康状态至优先级首位`);
+    log("warn", `[animeko] 所有详情节点均失败，重置健康状态至优先级首位`);
     API_HEALTH.subject = servers[0].url;
     return null;
   }
@@ -311,7 +345,7 @@ export default class AnimekoSource extends BaseSource {
     if (globals.useBangumiData) {
       const localMatches = await searchBangumiData(keyword, ['bangumi']);
       if (localMatches.length > 0) {
-        log("info", `[Animeko] Bangumi-Data 本地命中 ${localMatches.length} 条数据（检索词：${keyword}）`);
+        log("info", `[animeko] Bangumi-Data 本地命中 ${localMatches.length} 条数据（检索词：${keyword}）`);
         const mapped = localMatches.map(m => {
           const displayTitle = m.titles.find(t => t && t.includes(keyword)) || m.titles[1] || m.title;
           const finalTitle = displayTitle + (m.titleSuffix || '');
@@ -331,7 +365,7 @@ export default class AnimekoSource extends BaseSource {
         // 本地匹配结果同样执行关系检测
         if (mapped.length > 1) {
           const withRelations = await this.checkRelationsAndModifyTitles(mapped);
-          log("info", `[Animeko] 搜索完成（Bangumi-Data + 关系检测），共找到 ${withRelations.length} 个有效结果`);
+          log("info", `[animeko] 搜索完成（Bangumi-Data + 关系检测），共找到 ${withRelations.length} 个有效结果`);
           return this.transformResults(withRelations);
         }
 
@@ -342,7 +376,7 @@ export default class AnimekoSource extends BaseSource {
     try {
       // 标准化函数
       const searchKeyword = keyword.replace(/[._]/g, ' ').replace(/\s+/g, ' ').trim();
-      log("info", `[Animeko] 开始搜索 (V0): ${searchKeyword}`);
+      log("info", `[animeko] 开始搜索 (V0): ${searchKeyword}`);
 
       let allFilteredResults = [];
       let offset = 0;
@@ -351,8 +385,7 @@ export default class AnimekoSource extends BaseSource {
       while (true) {
         const searchPath = `/v0/search/subjects?limit=${limit}&offset=${offset}`;
         const officialUrl = `https://api.bgm.tv${searchPath}`;
-        const mirrorUrl = `https://api.bangumi.one${searchPath}`;
-        
+
         // 获取可能被代理的官方 URL
         const proxySearchUrl = this._applyProxyForSearch(officialUrl);
 
@@ -363,11 +396,11 @@ export default class AnimekoSource extends BaseSource {
         if (proxySearchUrl !== officialUrl) {
           endpointQueue = [
             { id: 'PROXY_OFFICIAL', url: proxySearchUrl },
-            { id: 'MIRROR', url: mirrorUrl }
+            { id: 'MIRROR', mirror: true }
           ];
         } else {
           endpointQueue = [
-            { id: 'MIRROR', url: mirrorUrl },
+            { id: 'MIRROR', mirror: true },
             { id: 'OFFICIAL', url: officialUrl }
           ];
         }
@@ -381,23 +414,41 @@ export default class AnimekoSource extends BaseSource {
 
         let resp = null;
         for (const ep of endpointQueue) {
+          // 镜像节点：当前域名不可用时经发布页获取备用域名重试
+          if (ep.mirror) {
+            const mirrorResult = await requestMirror(async (base) => {
+              const mirrorResp = await httpPost(`${base}${searchPath}`, JSON.stringify(payload), {
+                headers: this.headers,
+                timeout: 5000 // 限制搜索超时时间，确保多节点故障转移的流畅性
+              });
+              return (mirrorResp && mirrorResp.data) ? mirrorResp : null;
+            });
+
+            if (mirrorResult) {
+              resp = mirrorResult.result;
+              log("info", `[animeko] 搜索节点 [MIRROR] 请求成功 (${mirrorResult.base}, offset: ${offset})`);
+              break;
+            }
+            continue;
+          }
+
           try {
             resp = await httpPost(ep.url, JSON.stringify(payload), {
               headers: this.headers,
               timeout: 5000 // 限制搜索超时时间，确保多节点故障转移的流畅性
             });
-            
+
             if (resp && resp.data) {
-              log("info", `[Animeko] 搜索节点 [${ep.id}] 请求成功 (offset: ${offset})`);
+              log("info", `[animeko] 搜索节点 [${ep.id}] 请求成功 (offset: ${offset})`);
               break;
             }
           } catch (error) {
-            log("warn", `[Animeko] 搜索节点 [${ep.id}] 请求失败: ${error.message}`);
+            log("warn", `[animeko] 搜索节点 [${ep.id}] 请求失败: ${error.message}`);
           }
         }
 
         if (!resp || !resp.data) {
-          log("info", `[Animeko] 搜索请求所有节点均失败或无数据返回 (offset: ${offset})`);
+          log("info", `[animeko] 搜索请求所有节点均失败或无数据返回 (offset: ${offset})`);
           break;
         }
 
@@ -416,7 +467,7 @@ export default class AnimekoSource extends BaseSource {
 
         // 核心分页判断逻辑
         if (filteredBatch.length < limit) {
-          log("info", `[Animeko] 过滤后当前批次剩 ${filteredBatch.length} 个结果，停止翻页`);
+          log("info", `[animeko] 过滤后当前批次剩 ${filteredBatch.length} 个结果，停止翻页`);
           break;
         }
 
@@ -424,13 +475,13 @@ export default class AnimekoSource extends BaseSource {
 
         // 安全熔断：限制最大翻页次数（例如获取前 60 条）防止特殊情况下的无意义消耗
         if (offset >= 60) {
-          log("warn", `[Animeko] 搜索翻页达到安全上限(60)，强制停止`);
+          log("warn", `[animeko] 搜索翻页达到安全上限(60)，强制停止`);
           break;
         }
       }
 
       if (allFilteredResults.length === 0) {
-        log("info", "[Animeko] 过滤后无匹配结果");
+        log("info", "[animeko] 过滤后无匹配结果");
         return [];
       }
 
@@ -442,10 +493,10 @@ export default class AnimekoSource extends BaseSource {
         uniqueResults = await this.checkRelationsAndModifyTitles(uniqueResults);
       }
 
-      log("info", `[Animeko] 搜索完成，共找到 ${uniqueResults.length} 个有效结果`);
+      log("info", `[animeko] 搜索完成，共找到 ${uniqueResults.length} 个有效结果`);
       return this.transformResults(uniqueResults);
     } catch (error) {
-      log("error", "[Animeko] Search error:", {
+      log("error", "[animeko] Search error:", {
         message: error.message,
         name: error.name,
         stack: error.stack,
@@ -477,8 +528,8 @@ export default class AnimekoSource extends BaseSource {
         });
       }
 
-      // 只要主标题、中文名或任一别名符合匹配条件，即保留该条目
-      return titles.some(t => t && titleMatches(t, keyword));
+      // 只要主标题、中文名或任一别名符合匹配条件，即保留该条目；同一作品的全部标题归为一个判定结果
+      return titles.some(t => t && titleMatches(t, keyword, null, false, 0.8, item.name || titles[0]));
     });
   }
 
@@ -527,7 +578,7 @@ export default class AnimekoSource extends BaseSource {
           const relationInfo = relations.find(r => r.id === subjectB.id);
 
           if (relationInfo) {
-            log("info", `[Animeko] 检测到关系: [${nameA}] -> ${relationInfo.relation} -> [${nameB}]`);
+            log("info", `[animeko] 检测到关系: [${nameA}] -> ${relationInfo.relation} -> [${nameB}]`);
 
             const targetRelations = ["续集", "番外篇", "主线故事", "前传", "不同演绎", "衍生"];
 
@@ -696,7 +747,7 @@ export default class AnimekoSource extends BaseSource {
     try {
       const v2Data = await this._fetchAnimekoSubject(subjectId);
       if (!v2Data || !v2Data.episodes || !Array.isArray(v2Data.episodes)) {
-        if (v2Data) log("info", `[Animeko] Subject ${subjectId} 无剧集数据`);
+        if (v2Data) log("info", `[animeko] Subject ${subjectId} 无剧集数据`);
         return [];
       }
 
@@ -711,7 +762,7 @@ export default class AnimekoSource extends BaseSource {
       }));
 
     } catch (error) {
-      log("error", "[Animeko] GetEpisodes error:", {
+      log("error", "[animeko] GetEpisodes error:", {
         message: error.message,
         id: subjectId
       });
@@ -731,7 +782,7 @@ export default class AnimekoSource extends BaseSource {
     const tmpAnimes = [];
 
     if (!sourceAnimes || !Array.isArray(sourceAnimes)) {
-      if (sourceAnimes) log("error", "[Animeko] sourceAnimes is not a valid array");
+      if (sourceAnimes) log("error", "[animeko] sourceAnimes is not a valid array");
       return [];
     }
 
@@ -751,7 +802,7 @@ export default class AnimekoSource extends BaseSource {
       // 如果已命中目标，减少详情请求量
       if (seasonFiltered.length > 0) {
         filteredAnimes = seasonFiltered;
-        log("info", `[Animeko] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
+        log("info", `[animeko] 结果已命中目标季(第${resolvedQuerySeason}季)，跳过非目标季相关请求`);
       }
     }
 
@@ -808,7 +859,7 @@ export default class AnimekoSource extends BaseSource {
             if (globals.animes.length > globals.MAX_ANIMES) removeEarliestAnime();
           }
         } catch (error) {
-          log("error", `[Animeko] Error processing anime ${anime.id}: ${error.message}`);
+          log("error", `[animeko] Error processing anime ${anime.id}: ${error.message}`);
         }
       })
     );
@@ -838,7 +889,7 @@ export default class AnimekoSource extends BaseSource {
     }
 
     if (!realId) {
-      log("error", "[Animeko] 无效的 episodeId");
+      log("error", "[animeko] 无效的 episodeId");
       return [];
     }
 
@@ -859,7 +910,7 @@ export default class AnimekoSource extends BaseSource {
         const hostUrl = servers[hostIndex];
         const targetUrl = `${hostUrl}/v1/danmaku/${realId}`;
         
-        log("info", `[Animeko] 尝试使用 ${hostUrl} 节点获取弹幕`);
+        log("info", `[animeko] 尝试使用 ${hostUrl} 节点获取弹幕`);
 
         try {
             const resp = await httpGet(targetUrl, { 
@@ -871,21 +922,21 @@ export default class AnimekoSource extends BaseSource {
                 const danmuList = resp.data.danmakuList;
                 if (danmuList && Array.isArray(danmuList)) {
                     if (API_HEALTH.danmu !== hostUrl) {
-                        log("info", `[Animeko] 弹幕域节点健康状态更新: ${API_HEALTH.danmu} -> ${hostUrl}`);
+                        log("info", `[animeko] 弹幕域节点健康状态更新: ${API_HEALTH.danmu} -> ${hostUrl}`);
                         API_HEALTH.danmu = hostUrl;
                     }
-                    log("info", `[Animeko] 成功获取弹幕，共 ${danmuList.length} 条 (${hostUrl}节点)`);
+                    log("info", `[animeko] 成功获取弹幕，共 ${danmuList.length} 条 (${hostUrl}节点)`);
                     return danmuList;
                 }
             }
-            log("info", `[Animeko] ${hostUrl} 节点获取失败/无数据，触发降级`);
+            log("info", `[animeko] ${hostUrl} 节点获取失败/无数据，触发降级`);
         } catch (error) {
-            log("warn", `[Animeko] 请求节点失败: ${hostUrl} - ${error.message}`);
+            log("warn", `[animeko] 请求节点失败: ${hostUrl} - ${error.message}`);
         }
     }
 
     // 所有节点轮换完毕仍未获取到数据，重置健康状态至首选节点
-    log("info", `[Animeko] 弹幕域所有降级节点均失败，重置健康状态至首选节点`);
+    log("info", `[animeko] 弹幕域所有降级节点均失败，重置健康状态至首选节点`);
     API_HEALTH.danmu = servers[0];
 
     return [];
@@ -920,6 +971,14 @@ export default class AnimekoSource extends BaseSource {
     return this.getEpisodeDanmu(url);
   }
 
+  buildDanAnyPayload(comments) {
+    return {
+      adapterId: 'dan_any.adapter.animeko-json',
+      payload: { danmakuList: comments },
+      options: { platformTag: 'animeko', extractLikes: false },
+    };
+  }
+
   /**
    * 格式化弹幕为标准格式
    * @param {Array} comments 原始弹幕数据
@@ -936,12 +995,11 @@ export default class AnimekoSource extends BaseSource {
         const time = (Number(info.playTime) / 1000).toFixed(2);
         const mode = locationMap[info.location] || 1;
         const color = info.color === -1 ? 16777215 : info.color;
-        const text = globals.danmuSimplifiedTraditional === 'simplified' ? simplized(info.text) : info.text;
 
         return {
           cid: item.id,
           p: `${time},${mode},${color},[animeko]`,
-          m: text
+          m: info.text
         };
       });
   }

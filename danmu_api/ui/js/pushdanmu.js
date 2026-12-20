@@ -90,12 +90,13 @@ function displayAnimeListForPush(animes, pushUrl) {
     const container = document.getElementById('push-anime-list');
     let html = '<h3>搜索结果</h3><div class="anime-grid">';
 
+    const safePushUrl = escapeHtml(pushUrl);
     animes.forEach(anime => {
         const imageUrl = anime.imageUrl || 'https://placehold.co/150x200?text=No+Image';
         html += \`
-            <div class="anime-item" onclick="getBangumiForPush(\${anime.animeId}, '\${pushUrl}')">
-                <img src="\${imageUrl}" alt="\${anime.animeTitle}" referrerpolicy="no-referrer" class="anime-item-img">
-                <h4 class="anime-title">\${anime.animeTitle} - 共\${anime.episodeCount}集</h4>
+            <div class="anime-item" data-push-url="\${safePushUrl}" onclick="getBangumiForPush(\${escapeHtml(String(anime.animeId))}, this.dataset.pushUrl)">
+                <img src="\${escapeHtml(imageUrl)}" alt="\${escapeHtml(anime.animeTitle)}" referrerpolicy="no-referrer" class="anime-item-img" onerror="applyAnimeCoverFallback(this)">
+                <h4 class="anime-title">\${escapeHtml(anime.animeTitle)} - 共\${escapeHtml(String(anime.episodeCount))}集</h4>
             </div>
         \`; 
     });
@@ -138,16 +139,16 @@ function getBangumiForPush(animeId, pushUrl) {
 // 展示剧集列表用于推送
 function displayEpisodeListForPush(animeTitle, episodes, pushUrl) {
     const container = document.getElementById('push-episode-list');
-    let html = \`<h3>剧集列表</h3><h4 class="text-yellow-gold">\${animeTitle}</h4>\`;
+    let html = \`<h3>剧集列表</h3><h4 class="text-yellow-gold">\${escapeHtml(animeTitle)}</h4>\`;
     
     // 添加跳转到指定集数的功能
     html += \`
-    <div class="jump-to-episode" style="margin-top: 15px; margin-bottom: 15px; padding: 10px; background: #f8f9fa; border-radius: 12px; display: flex; align-items: center; gap: 10px;">
+    <div class="jump-to-episode">
         <span>跳转到第</span>
-        <input type="number" id="jump-episode-input-push" placeholder="输入集数" min="1" style="padding: 8px; width: 90px; border: 1px solid #ccc; border-radius: 8px;">
+        <input type="number" id="jump-episode-input-push" class="jump-episode-input" placeholder="输入集数" min="1">
         <span>集</span>
-        <button class="btn btn-primary btn-sm" onclick="jumpToEpisodeForPushDanmu()" style="margin-left: 5px; border-radius: 8px;">跳转</button>
-        <span style="margin-left: 5px; color: #666; font-size: 14px;">共\${episodes.length}集</span>
+        <button class="btn btn-primary btn-sm jump-episode-btn" onclick="jumpToEpisodeForPushDanmu()">跳转</button>
+        <span class="jump-episode-total">共\${episodes.length}集</span>
     </div>\`;
     
     html += '<div class="episode-list-container">';
@@ -155,12 +156,13 @@ function displayEpisodeListForPush(animeTitle, episodes, pushUrl) {
     episodes.forEach(episode => {
         // 生成弹幕URL
         const commentUrl = window.location.origin + buildApiUrl('/api/v2/comment/' + episode.episodeId + '?format=xml');
+        const episodeLabel = episode.episodeTitle || '第' + episode.episodeNumber + '集';
         html += \`
-            <div class="episode-item" id="episode-item-push-\${episode.episodeNumber}">
+            <div class="episode-item" id="episode-item-push-\${escapeHtml(String(episode.episodeNumber))}">
                 <div class="episode-item-content">
-                    <strong>第\${episode.episodeNumber}集</strong> - \${episode.episodeTitle || '无标题'}
+                    <strong>第\${escapeHtml(String(episode.episodeNumber))}集</strong> - \${escapeHtml(episode.episodeTitle || '无标题')}
                 </div>
-                <button class="btn btn-success btn-sm episode-push-btn" onclick="pushDanmu('\${pushUrl}', '\${commentUrl}', '\${episode.episodeTitle || '第' + episode.episodeNumber + '集'}')">推送</button>
+                <button class="btn btn-success btn-sm episode-push-btn" data-push-url="\${escapeHtml(pushUrl)}" data-comment-url="\${escapeHtml(commentUrl)}" data-episode-title="\${escapeHtml(episodeLabel)}" onclick="pushDanmu(this.dataset.pushUrl, this.dataset.commentUrl, this.dataset.episodeTitle)">推送</button>
             </div>
         \`; 
     });

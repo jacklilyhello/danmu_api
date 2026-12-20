@@ -1,5 +1,6 @@
 import BaseHandler from "./base-handler.js";
 import { log } from "../../utils/log-util.js";
+import { Envs } from "../envs.js";
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -27,10 +28,12 @@ export class NodeHandler extends BaseHandler {
     let updated = false;
 
     try {
-      // 特殊处理 BLOCKED_WORDS：对值添加双引号并对反斜杠进行转义
       let processedValue = value;
-      if (key === 'BLOCKED_WORDS') {
-        // 如果值不是以双引号开头和结尾，则添加双引号
+      if (/[\r\n]/.test(String(processedValue))) {
+        // 多行值（如 AI_MATCH_PROMPT）按 JSON 字符串写入，换行在 .env 中保持单行、读回时还原
+        processedValue = JSON.stringify(String(processedValue).replace(/\r\n?/g, '\n'));
+      } else if (key === 'BLOCKED_WORDS') {
+        // BLOCKED_WORDS 的值可能含逗号等，加双引号包裹
         if (!processedValue.startsWith('"') && !processedValue.endsWith('"')) {
           processedValue = `"${processedValue}"`;
         }
@@ -64,13 +67,17 @@ export class NodeHandler extends BaseHandler {
         }
 
         fs.writeFileSync(envPath, lines.join('\n'), 'utf8');
-        log("info", `[system] [Server] Updated ${key} in .env`);
+        // 同步 .env 原始解析结果，使绕过 dotenv 截断读取的变量即时取到刚写入的值
+        if (Envs.rawEnvValues) {
+          Envs.rawEnvValues = Envs.parseRawEnvText(lines.join('\n'));
+        }
+        log("info", `[system] [server] Updated ${key} in .env`);
         updated = true;
       }
 
       return updated;
     } catch (error) {
-      log("error", '[system] [Server] Error updating configuration:', error.message);
+      log("error", '[system] [server] Error updating configuration:', error.message);
       throw error;
     }
   }
@@ -79,7 +86,9 @@ export class NodeHandler extends BaseHandler {
    * 设置环境变量并重新初始化全局配置
    */
   async setEnv(key, value) {
-    log("info", '[system] [Server] Setting environment variable:', key, '=', value);
+    // sensitiveKeys 为按 encrypt 读取的凭据类变量，其值仅在运行期使用，不在日志以明文呈现
+    const isSensitive = Envs.sensitiveKeys.has(key);
+    log("info", '[system] [server] Setting environment variable:', key, '=', isSensitive ? '***' : value);
 
     try {
       // 更新配置文件
@@ -91,7 +100,7 @@ export class NodeHandler extends BaseHandler {
 
       return this.updateLocalEnv(key, value);
     } catch (error) {
-      log("error", '[system] [Server] ✗ Failed to set environment variable:', error.message);
+      log("error", '[system] [server] ✗ Failed to set environment variable:', error.message);
     }
   }
 
@@ -127,7 +136,11 @@ export class NodeHandler extends BaseHandler {
         });
 
         fs.writeFileSync(envPath, filteredLines.join('\n'), 'utf8');
-        log("info", `[system] [Server] Deleted ${key} from .env`);
+        // 同步 .env 原始解析结果，使被删除的变量不残留于原始值中
+        if (Envs.rawEnvValues) {
+          Envs.rawEnvValues = Envs.parseRawEnvText(filteredLines.join('\n'));
+        }
+        log("info", `[system] [server] Deleted ${key} from .env`);
         deleted = true;
       }
 
@@ -137,7 +150,7 @@ export class NodeHandler extends BaseHandler {
 
       return false;
     } catch (error) {
-      log("error", '[system] [Server] ✗ Failed to delete environment variable:', error.message);
+      log("error", '[system] [server] ✗ Failed to delete environment variable:', error.message);
     }
   }
 }

@@ -1,25 +1,20 @@
 import { globals } from '../configs/globals.js';
-import { log } from './log-util.js'
+import { log, observeProbeHttp } from './log-util.js'
 import { AsyncLocalStorage } from 'node:async_hooks';
+import https from 'node:https';
+import http from 'node:http';
+import { extractPageTitle } from './http-shared.js';
+import { isPublicHttpUrl, isPublicIpAddress, isIpLiteralHost } from './http-shared-ssrf.js';
+export { toLogSourceName, jsonResponse, xmlResponse, binResponse, buildQueryString, sortedQueryString, updateQueryString, getPathname } from './http-shared.js';
 
 // 跨异步生命周期链路的日志上下文追踪器
 export const sourceLogContext = new AsyncLocalStorage();
 
-// 源调度键名（sourceOrderArr）到日志标签规范名称的映射
-// sourceOrderArr 中部分键名与对应源文件的标签命名不一致（如 360→360kan, imgo→mango）
-// 此映射表统一转换，确保 HTTP 日志标签与源文件内部标签一致
-const SOURCE_KEY_TO_LOG_NAME = {
-  '360': '360kan',
-  'imgo': 'mango',
-};
+// 单次搜索请求内的 HTTP 响应复用缓存: 相同 URL 的重复 GET 直接复用, 借助 AsyncLocalStorage 实现请求级隔离
+export const httpCacheContext = new AsyncLocalStorage();
 
-/**
- * 将 sourceOrderArr 中的调度键名转换为日志标签规范名称
- * @param {string} sourceKey - sourceOrderArr 中的键名
- * @returns {string} 对应的日志标签名称，如无映射则返回原值
- */
-export function toLogSourceName(sourceKey) {
-  return SOURCE_KEY_TO_LOG_NAME[sourceKey] || sourceKey;
+export function runWithHttpCache(fn) {
+  return httpCacheContext.run(new Map(), fn);
 }
 
 // =====================
@@ -33,11 +28,11 @@ export function toLogSourceName(sourceKey) {
  * @returns {Function} 监听器清理闭包
  */
 function linkSignal(externalSignal, internalController) {
-  if (!externalSignal) return () => {};
+  if (!externalSignal) return () => { };
 
   if (externalSignal.aborted) {
     internalController.abort();
-    return () => {};
+    return () => { };
   }
 
   const abortHandler = () => {
@@ -52,9 +47,250 @@ function linkSignal(externalSignal, internalController) {
   };
 }
 
+const IS_NODE_RUNTIME = globalThis.__FORWARD_WIDGET__ !== true
+  && typeof process !== 'undefined'
+  && Boolean(process.versions?.node);
+
+// 旧版 Node（<20.19.0，自带 undici 解析响应头时丢弃 Set-Cookie）与 iOS 巨魔（无 WebAssembly、无原生 fetch）改用 node-fetch v3（其 Headers 正常暴露 Set-Cookie）；降级边界与 esm-shim 的 20.19.0 一致，Node >= 20.19.0 仍用原生 fetch。判定仅依赖静态环境、进程内恒定，故模块加载时算一次并缓存。
+function detectNodeFetchDowngrade() {
+  if (!IS_NODE_RUNTIME) return typeof WebAssembly === 'undefined';
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  return major < 20 || (major === 20 && minor < 19);
+}
+
+const USE_NODE_FETCH = detectNodeFetchDowngrade();
+if (USE_NODE_FETCH) {
+  // 模块载入时 logLevel 尚未初始化，用 console.log 保证启动提示必现
+  console.log("[system] [http] 检测到旧版Node/iOS环境，已全局切换至 node-fetch v3 作为请求实现");
+}
+
+// 降级分支共享 keep-alive Agent，复用 TCP/TLS 连接以与原生 undici 连接池达到实际等价（消除重复握手开销）；按协议区分 https/http
+const nodeFetchHttpsAgent = USE_NODE_FETCH && IS_NODE_RUNTIME ? new https.Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 256 }) : null;
+const nodeFetchHttpAgent = USE_NODE_FETCH && IS_NODE_RUNTIME ? new http.Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 256 }) : null;
+function nodeFetchAgent(parsedUrl) {
+  const protocol = parsedUrl instanceof URL ? parsedUrl.protocol : new URL(parsedUrl).protocol;
+  return protocol === 'https:' ? nodeFetchHttpsAgent : nodeFetchHttpAgent;
+}
+
+function shouldUseNodeFetch() {
+  return USE_NODE_FETCH;
+}
+
+// 公网目标逐跳校验：目标须为公网 http(s) 主机（主机字符串 + DNS 全部地址校验，连接固定到已校验 IP），
+// 防止公网地址 302 到内网成为 SSRF 跳板
+export const MAX_REDIRECT_HOPS = 20;
+export const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+// 跨源跳转时移除的凭据请求头（与 fetch 规范一致）
+export const CROSS_ORIGIN_REDIRECT_STRIPPED_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+// 3xx 跟随改写为 GET 时移除的请求体相关请求头
+export const REDIRECT_DROPPED_BODY_HEADERS = new Set(['content-type', 'content-length', 'content-language', 'content-location', 'content-encoding', 'transfer-encoding']);
+
+// 3xx 跟随的方法改写：303 的非 GET/HEAD 请求与 301/302 的 POST 请求改为 GET 并丢弃请求体
+export function shouldSwitchRedirectToGet(statusCode, method) {
+  if (statusCode === 303) return method !== 'GET' && method !== 'HEAD';
+  return (statusCode === 301 || statusCode === 302) && method === 'POST';
+}
+
+// 运行时缺少 node:dns 接口（或接口未实现）时退化为仅主机校验；其余解析失败一律拒绝
+const DNS_RUNTIME_UNAVAILABLE_CODES = new Set(['ERR_NOT_IMPLEMENTED', 'ERR_UNSUPPORTED_OPERATION', 'ERR_INVALID_ARG_TYPE']);
+
+let dnsPromisesPromise = null;
+function loadDnsPromises() {
+  if (!IS_NODE_RUNTIME) return Promise.resolve(null);
+  if (!dnsPromisesPromise) {
+    // 计算模块名避免无 Node DNS 接口的打包环境静态解析，导入失败时该运行时退化为纯主机字符串校验
+    const dnsModuleName = ['node:dns', 'promises'].join('/');
+    dnsPromisesPromise = import(dnsModuleName).then(mod => mod.default || mod).catch(() => null);
+  }
+  return dnsPromisesPromise;
+}
+
+// 已校验公网 IP 按主机登记，供固定连接的 lookup 读取；有界避免长期积累
+const PINNED_ADDRESS_LIMIT = 256;
+const pinnedAddressesByHost = new Map();
+function rememberPinnedAddresses(host, addresses) {
+  if (!addresses || addresses.length === 0) return;
+  pinnedAddressesByHost.delete(host);
+  pinnedAddressesByHost.set(host, addresses);
+  while (pinnedAddressesByHost.size > PINNED_ADDRESS_LIMIT) {
+    pinnedAddressesByHost.delete(pinnedAddressesByHost.keys().next().value);
+  }
+}
+
+// 以已校验地址列表生成 lookup 回调：options.all 返回全部记录，否则返回首个地址
+export function createPinnedLookup(addresses) {
+  const records = addresses.map(address => ({ address, family: address.includes(':') ? 6 : 4 }));
+  return (hostname, options, callback) => {
+    if (options?.all) callback(null, records);
+    else callback(null, records[0].address, records[0].family);
+  };
+}
+
+function pinnedLookup(hostname, options, callback) {
+  const addresses = pinnedAddressesByHost.get(hostname);
+  if (!addresses || addresses.length === 0) {
+    callback(new Error(`No validated public address for host: ${hostname}`));
+    return;
+  }
+  createPinnedLookup(addresses)(hostname, options, callback);
+}
+
+const pinnedNodeFetchHttpsAgent = USE_NODE_FETCH && IS_NODE_RUNTIME
+  ? new https.Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 256, lookup: pinnedLookup }) : null;
+const pinnedNodeFetchHttpAgent = USE_NODE_FETCH && IS_NODE_RUNTIME
+  ? new http.Agent({ keepAlive: true, keepAliveMsecs: 1000, maxSockets: 256, lookup: pinnedLookup }) : null;
+function pinnedNodeFetchAgent(parsedUrl) {
+  const protocol = parsedUrl instanceof URL ? parsedUrl.protocol : new URL(parsedUrl).protocol;
+  return protocol === 'https:' ? pinnedNodeFetchHttpsAgent : pinnedNodeFetchHttpAgent;
+}
+
+let publicFetchAgent = null;
+let publicFetchAgentPromise = null;
+async function getPublicFetchAgent() {
+  if (!publicFetchAgentPromise) {
+    // undici 用于为 Node 原生 fetch 提供按已校验 IP 建连的连接器；不可用时降级为普通 fetch
+    const undiciName = ['und', 'ici'].join('');
+    publicFetchAgentPromise = import(undiciName)
+      .then(mod => mod.Agent || mod.default?.Agent || null)
+      .catch(() => null);
+  }
+  const AgentCtor = await publicFetchAgentPromise;
+  if (!AgentCtor) return null;
+  if (!publicFetchAgent) publicFetchAgent = new AgentCtor({ connect: { lookup: pinnedLookup } });
+  return publicFetchAgent;
+}
+
+// 解析公网 http(s) 目标：主机字符串校验通过后解析全部 A/AAAA 并逐一校验为公网地址；
+// 无 DNS 接口的运行时（如边缘 Worker）退化为主机字符串校验；返回已校验地址供连接固定
+export async function resolvePublicHttpTarget(rawUrl, role = 'URL') {
+  const targetUrl = String(rawUrl || '').trim();
+  if (!isPublicHttpUrl(targetUrl)) throw new Error(`${role} is not a public http(s) host: ${rawUrl}`);
+  const parsed = new URL(targetUrl);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (isIpLiteralHost(host)) {
+    return { url: targetUrl, host, addresses: null };
+  }
+  const dnsPromises = await loadDnsPromises();
+  if (!dnsPromises || typeof dnsPromises.lookup !== 'function') {
+    return { url: targetUrl, host, addresses: null };
+  }
+  let records;
+  try {
+    records = await dnsPromises.lookup(host, { all: true, verbatim: true });
+  } catch (error) {
+    const code = error?.code;
+    if (!code || DNS_RUNTIME_UNAVAILABLE_CODES.has(code)) {
+      // DNS 接口不可用（边缘运行时兼容层）时保留主机字符串校验
+      return { url: targetUrl, host, addresses: null };
+    }
+    throw new Error(`${role} DNS resolution failed: ${host}`);
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`${role} DNS resolution returned no address: ${host}`);
+  }
+  const addresses = records.map(record => record?.address).filter(Boolean);
+  if (addresses.length === 0 || addresses.some(address => !isPublicIpAddress(address))) {
+    throw new Error(`${role} resolves to a non-public address: ${host}`);
+  }
+  return { url: targetUrl, host, addresses };
+}
+
+// 丢弃重定向响应体：Web 流 cancel、node-fetch 流 resume，避免完整缓冲响应体占用内存
+async function discardResponseBody(response) {
+  const body = response?.body;
+  if (!body) return;
+  try {
+    if (typeof body.cancel === 'function') await body.cancel();
+    else if (typeof body.resume === 'function') body.resume();
+  } catch { /* 响应体已关闭或不可取消时忽略 */ }
+}
+
+// 按运行时选择实现发送单次请求；目标有已校验地址时把实际连接固定到该 IP
+async function sendPinnedRequest(target, init) {
+  const addresses = target.addresses?.length ? target.addresses : null;
+  if (addresses) rememberPinnedAddresses(target.host, addresses);
+  if (shouldUseNodeFetch()) {
+    const nodeFetch = (await import('node-fetch')).default;
+    return nodeFetch(target.url, { ...init, agent: addresses ? pinnedNodeFetchAgent : nodeFetchAgent });
+  }
+  if (addresses) {
+    const dispatcher = await getPublicFetchAgent();
+    if (dispatcher) return fetch(target.url, { ...init, dispatcher });
+  }
+  return fetch(target.url, init);
+}
+
+async function sendRequestRaw(url, init) {
+  if (shouldUseNodeFetch()) {
+    const nodeFetch = (await import('node-fetch')).default;
+    return nodeFetch(url, { ...init, agent: nodeFetchAgent });
+  }
+  return fetch(url, init);
+}
+
+// 面向公网 http(s) 目标的安全请求：每跳解析 DNS 校验全部地址并固定连接 IP，逐跳处理 3xx
+async function fetchPublicTarget({ url, method, headers, body, signal, followRedirects = true }) {
+  let currentUrl = url;
+  let currentMethod = method;
+  let currentHeaders = { ...headers };
+  let currentBody = body;
+  for (let hop = 0; ; hop++) {
+    const target = await resolvePublicHttpTarget(currentUrl, hop === 0 ? 'URL' : 'Redirect target');
+    const requestInit = {
+      method: currentMethod,
+      headers: currentHeaders,
+      signal,
+      redirect: 'manual',
+    };
+    if (currentBody !== undefined && currentBody !== null) requestInit.body = currentBody;
+    const response = await sendPinnedRequest(target, requestInit);
+    if (!followRedirects || !REDIRECT_STATUS_CODES.has(response.status)) return response;
+    const location = response.headers?.get?.('location');
+    if (!location) return response;
+    let nextUrl;
+    try { nextUrl = new URL(location, currentUrl).toString(); } catch { return response; }
+    if (hop >= MAX_REDIRECT_HOPS) {
+      await discardResponseBody(response);
+      throw new Error(`Too many redirects: ${currentUrl}`);
+    }
+    if (!isPublicHttpUrl(nextUrl)) {
+      await discardResponseBody(response);
+      throw new Error(`Redirect target is not a public http(s) host: ${nextUrl}`);
+    }
+    await discardResponseBody(response);
+    if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
+      currentHeaders = Object.fromEntries(Object.entries(currentHeaders).filter(([key]) =>
+        !CROSS_ORIGIN_REDIRECT_STRIPPED_HEADERS.has(key.toLowerCase())));
+    }
+    if (shouldSwitchRedirectToGet(response.status, currentMethod)) {
+      currentMethod = 'GET';
+      currentBody = undefined;
+      currentHeaders = Object.fromEntries(Object.entries(currentHeaders).filter(([key]) =>
+        !REDIRECT_DROPPED_BODY_HEADERS.has(key.toLowerCase())));
+    }
+    currentUrl = nextUrl;
+  }
+}
+
 export async function httpGet(url, options = {}) {
+  return observeProbeHttp(() => httpGetBody(url, options));
+}
+
+async function httpGetBody(url, options = {}) {
+  // 单次搜索请求内 HTTP 响应复用: 若当前请求上下文已激活复用缓存且本 URL 已缓存, 直接返回克隆结果, 跳过重复网络请求
+  const requestHttpCache = httpCacheContext.getStore();
+  // 重试调用传入 bypassCache 时跳过复用，避免复用首次已缓存的失败响应而令重试被静默吞掉
+  const bypassCache = options.bypassCache === true;
+  if (requestHttpCache && !bypassCache && requestHttpCache.has(url)) {
+    const cached = requestHttpCache.get(url);
+    log("info", `[${sourceLogContext.getStore() || 'system'}] [请求复用] 复用请求内已缓存的 HTTP 响应, 跳过重复请求: ${url}`);
+    return { data: structuredClone(cached.data), status: cached.status, headers: { ...cached.headers } };
+  }
+
   // 从 options 中获取重试次数，默认为 0
   const maxRetries = parseInt(options.retries || '0', 10) || 0;
+  // GET 与 POST 行为保持一致：默认跟随重定向，allow_redirects 为 false 时禁止（用于截获 302 Location）
+  const allow_redirects = options.allow_redirects !== false;
   // 提取允许放行的特定状态码白名单
   const validStatusCodes = Array.isArray(options.validStatusCodes) ? options.validStatusCodes : [];
   let lastError;
@@ -86,28 +322,18 @@ export async function httpGet(url, options = {}) {
     const cleanupSignal = linkSignal(options.signal, controller);
 
     try {
-      // 兼容iOS巨魔环境：使用node-fetch替代内置fetch
-      let response;
-      if (typeof WebAssembly === 'undefined') {
-        log("info", "[Utils] [HTTP] iOS环境降级使用node-fetch");
-        const fetch = (await import('node-fetch')).default;
-        response = await fetch(url, {
+      // 公网目标统一校验并固定连接（含 DNS/IP）；禁止重定向时仍校验首个目标；内网/自建服务地址保持原行为
+      const publicTarget = isPublicHttpUrl(url);
+      const response = publicTarget
+        ? await fetchPublicTarget({
+          url, method: 'GET', headers: { ...options.headers }, signal: controller.signal, followRedirects: allow_redirects,
+        })
+        : await sendRequestRaw(url, {
           method: 'GET',
-          headers: {
-            ...options.headers,
-          },
-          signal: controller.signal
+          headers: { ...options.headers },
+          signal: controller.signal,
+          redirect: allow_redirects ? 'follow' : 'manual',
         });
-      } else {
-        // 现代浏览器环境
-        response = await fetch(url, {
-          method: 'GET',
-          headers: {
-            ...options.headers,
-          },
-          signal: controller.signal
-        });
-      }
 
       clearTimeout(timeoutId);
 
@@ -119,7 +345,7 @@ export async function httpGet(url, options = {}) {
       let data;
 
       if (options.base64Data) {
-        log("info", "[Utils] [HTTP] base64模式");
+        log("info", "[system] [http] base64模式");
 
         // 先拿二进制
         const arrayBuffer = await response.arrayBuffer();
@@ -135,7 +361,7 @@ export async function httpGet(url, options = {}) {
         data = btoa(binary); // 得到 base64 字符串
 
       } else if (options.zlibMode) {
-        log("info", "[Utils] [HTTP] zlib模式")
+        log("info", "[system] [http] zlib模式")
 
         // 获取 ArrayBuffer
         const arrayBuffer = await response.arrayBuffer();
@@ -156,7 +382,7 @@ export async function httpGet(url, options = {}) {
           }
         } else {
           // iOS巨魔环境降级处理：使用pako库
-          log("info", "[Utils] [HTTP] iOS环境降级使用pako解压");
+          log("info", "[system] [http] iOS环境降级使用pako解压");
           try {
             // 动态导入pako库
             const pako = await import('pako');
@@ -172,7 +398,18 @@ export async function httpGet(url, options = {}) {
 
         data = decodedData; // 更新解压后的数据
       } else {
-        data = await response.text();
+        // 个别旧站点（如搜狐 videolist）仍返回 GBK；调用方可显式指定编码。
+        if (options.encoding) {
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          let encoding = options.encoding;
+          if (encoding === 'auto') {
+            const contentType = response.headers.get('content-type') || '';
+            encoding = /charset\s*=\s*(gbk|gb2312|big5)/i.exec(contentType)?.[1] || 'utf-8';
+          }
+          data = new TextDecoder(encoding).decode(bytes);
+        } else {
+          data = await response.text();
+        }
       }
 
       let parsedData;
@@ -203,6 +440,11 @@ export async function httpGet(url, options = {}) {
       // 请求成功，返回结果
       if (attempt > 0) {
         log("info", `[${currentSource}] [请求模拟] 重试成功`);
+      }
+
+      // 将本次响应记入请求内复用缓存, 供同请求内相同 URL 的后续请求直接复用
+      if (requestHttpCache && !bypassCache) {
+        requestHttpCache.set(url, { data: structuredClone(parsedData), status: response.status, headers });
       }
 
       // 模拟 iOS 环境：返回 { data: ... } 结构
@@ -260,6 +502,10 @@ export async function httpGet(url, options = {}) {
 }
 
 export async function httpPost(url, body, options = {}) {
+  return observeProbeHttp(() => httpPostBody(url, body, options));
+}
+
+async function httpPostBody(url, body, options = {}) {
   // 从 options 中获取重试次数，默认为 0
   const maxRetries = parseInt(options.retries || '0', 10) || 0;
   const validStatusCodes = Array.isArray(options.validStatusCodes) ? options.validStatusCodes : [];
@@ -292,30 +538,21 @@ export async function httpPost(url, body, options = {}) {
 
     // 处理请求头、body 和其他参数
     const { headers = {}, params, allow_redirects = true } = options;
-    const fetchOptions = {
-      method: 'POST',
-      headers: {
-        ...headers,
-      },
-      body: body,
-      signal: controller.signal
-    };
-
-    if (!allow_redirects) {
-      fetchOptions.redirect = 'manual';  // 禁止重定向
-    }
 
     try {
-      // 兼容iOS巨魔环境：使用node-fetch替代内置fetch
-      let response;
-      if (typeof WebAssembly === 'undefined') {
-        log("info", "[Utils] [HTTP] iOS环境降级使用node-fetch");
-        const fetch = (await import('node-fetch')).default;
-        response = await fetch(url, fetchOptions);
-      } else {
-        // 现代浏览器环境
-        response = await fetch(url, fetchOptions);
-      }
+      // 公网目标统一校验并固定连接（含 DNS/IP，覆盖 POST 重定向与 307/308 body 保留）；禁止重定向时仍校验首个目标；内网/自建服务地址保持原行为
+      const publicTarget = isPublicHttpUrl(url);
+      const response = publicTarget
+        ? await fetchPublicTarget({
+          url, method: 'POST', headers: { ...headers }, body, signal: controller.signal, followRedirects: allow_redirects,
+        })
+        : await sendRequestRaw(url, {
+          method: 'POST',
+          headers: { ...headers },
+          body,
+          signal: controller.signal,
+          redirect: allow_redirects ? 'follow' : 'manual',
+        });
 
       clearTimeout(timeoutId);
 
@@ -400,20 +637,27 @@ export async function httpPost(url, body, options = {}) {
  * @param {object} [options] - 选项
  * @param {object} [options.headers] - 请求头
  * @param {object} [options.params] - 查询参数（暂未实现）
- * @param {boolean} [options.allow_redirects=true] - 是否允许重定向（暂未实现）
+ * @param {boolean} [options.allow_redirects=true] - 是否允许重定向（与 GET/POST 行为一致，false 时禁止以截获 3xx Location）
  * @returns {Promise<{data: any, status: number, headers: Record<string, string>}>}
  */
 async function httpRequestMethod(method, url, body, options = {}) {
+  return observeProbeHttp(() => httpRequestMethodBody(method, url, body, options));
+}
+
+async function httpRequestMethodBody(method, url, body, options = {}) {
   const currentSource = sourceLogContext.getStore() || "system";
   log("info", `[${currentSource}] [请求模拟] HTTP ${method}: ${url}`);
 
-  const { headers = {} } = options;
+  const { headers = {}, allow_redirects = true } = options;
   const validStatusCodes = Array.isArray(options.validStatusCodes) ? options.validStatusCodes : [];
 
   const fetchOptions = {
     method,
     headers: { ...headers },
   };
+
+  // 与 GET/POST 行为一致：默认跟随重定向，allow_redirects 为 false 时禁止（用于截获 3xx Location）
+  fetchOptions.redirect = allow_redirects ? 'follow' : 'manual';
 
   // 只有在 body 存在时才设置（DELETE 通常无 body）
   if (body !== undefined && body !== null) {
@@ -430,7 +674,14 @@ async function httpRequestMethod(method, url, body, options = {}) {
   }
 
   try {
-    const response = await fetch(url, fetchOptions);
+    // 兼容iOS巨魔或旧版Node：使用node-fetch替代内置fetch
+    let response;
+    if (shouldUseNodeFetch()) {
+      const fetch = (await import('node-fetch')).default;
+      response = await fetch(url, { ...fetchOptions, agent: nodeFetchAgent });
+    } else {
+      response = await fetch(url, fetchOptions);
+    }
     const textData = await response.text();
 
     if (!response.ok && !validStatusCodes.includes(response.status)) {
@@ -486,172 +737,13 @@ export async function getPageTitle(url) {
       }
     });
 
-    // response.data 包含 HTML 内容
-    const html = response.data;
-
-    // 方法1: 使用正则表达式提取 <title> 标签
-    const titleMatch = html.match(/<title[^>]*>(.*?)<\/title>/i);
-    if (titleMatch && titleMatch[1]) {
-      // 解码 HTML 实体（如 &nbsp; &amp; 等）
-      const title = titleMatch[1]
-        .replace(/&nbsp;/g, ' ')
-        .replace(/&amp;/g, '&')
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;/g, "'")
-        .trim();
-
-      return title;
-    }
-
-    // 如果没找到 title 标签
-    return url;
+    return extractPageTitle(response.data, url);
 
   } catch (error) {
     const currentSource = sourceLogContext.getStore() || "system";
     log("error", `[${currentSource}] 获取标题失败: ${error.message}`);
     return url;
   }
-}
-
-export function jsonResponse(data, status = 200) {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { 
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*"
-    }
-  });
-}
-
-export function xmlResponse(data, status = 200) {
-  // 确保 data 是字符串且以 <?xml 开头
-  if (typeof data !== 'string' || !data.trim().startsWith('<?xml')) {
-    throw new Error('Expected data to be an XML string starting with <?xml');
-  }
-
-  // 直接返回 XML 字符串作为 Response 的 body
-  return new Response(data, {
-    status,
-    headers: { 
-      "Content-Type": "application/xml",
-      "Access-Control-Allow-Origin": "*"
-    }
-  });
-}
-
-export function buildQueryString(params, encode = true) {
-  const encodeFn = encode ? encodeURIComponent : (v) => v;
-  let queryString = '';
-
-  // 遍历 params 对象的每个属性
-  for (let key in params) {
-    if (params.hasOwnProperty(key)) {
-      // 如果 queryString 已经有参数了，则添加 '&'
-      if (queryString.length > 0) {
-        queryString += '&';
-      }
-
-      // 将 key 和 value 使用 encodeURIComponent 编码，并拼接成查询字符串
-      queryString += encodeFn(key) + '=' + encodeFn(params[key]);
-    }
-  }
-
-  return queryString;
-}
-
-export function sortedQueryString(params = {}) {
-  const normalized = {};
-  for (const [k, v] of Object.entries(params)) {
-    if (typeof v === "boolean") normalized[k] = v ? "true" : "false";
-    else if (v == null) normalized[k] = "";
-    else normalized[k] = String(v);
-  }
-
-  // 获取对象的所有键并排序
-  const keys = [];
-  for (const key in normalized) {
-    if (Object.prototype.hasOwnProperty.call(normalized, key)) {
-      keys.push(key);
-    }
-  }
-  keys.sort();
-
-  // 构建键值对数组
-  const pairs = [];
-  for (const key of keys) {
-    // 对键和值进行 URL 编码
-    const encodedKey = encodeURIComponent(key);
-    const encodedValue = encodeURIComponent(normalized[key]);
-    pairs.push(`${encodedKey}=${encodedValue}`);
-  }
-
-  // 用 & 连接所有键值对
-  return pairs.join('&');
-}
-
-export function updateQueryString(url, params) {
-  // 解析 URL
-  let baseUrl = url;
-  let queryString = '';
-  const hashIndex = url.indexOf('#');
-  let hash = '';
-  if (hashIndex !== -1) {
-    baseUrl = url.substring(0, hashIndex);
-    hash = url.substring(hashIndex);
-  }
-  const queryIndex = baseUrl.indexOf('?');
-  if (queryIndex !== -1) {
-    queryString = baseUrl.substring(queryIndex + 1);
-    baseUrl = baseUrl.substring(0, queryIndex);
-  }
-
-  // 解析现有查询字符串为对象
-  const queryParams = {};
-  if (queryString) {
-    const pairs = queryString.split('&');
-    for (const pair of pairs) {
-      if (pair) {
-        const [key, value = ''] = pair.split('=').map(decodeURIComponent);
-        queryParams[key] = value;
-      }
-    }
-  }
-
-  // 更新参数
-  for (const key in params) {
-    if (Object.prototype.hasOwnProperty.call(params, key)) {
-      queryParams[key] = params[key];
-    }
-  }
-
-  // 构建新的查询字符串
-  const newQuery = [];
-  for (const key in queryParams) {
-    if (Object.prototype.hasOwnProperty.call(queryParams, key)) {
-      newQuery.push(
-        `${encodeURIComponent(key)}=${encodeURIComponent(queryParams[key])}`
-      );
-    }
-  }
-
-  // 拼接最终 URL
-  return baseUrl + (newQuery.length ? '?' + newQuery.join('&') : '') + hash;
-}
-
-export function getPathname(url) {
-  // 查找路径的起始位置（跳过协议和主机部分）
-  let pathnameStart = url.indexOf('//') + 2;
-  if (pathnameStart === 1) pathnameStart = 0; // 如果没有协议部分
-  const pathStart = url.indexOf('/', pathnameStart);
-  if (pathStart === -1) return '/'; // 如果没有路径，返回默认根路径
-  const queryStart = url.indexOf('?', pathStart);
-  const hashStart = url.indexOf('#', pathStart);
-  // 确定路径的结束位置（查询字符串或片段之前）
-  let pathEnd = queryStart !== -1 ? queryStart : (hashStart !== -1 ? hashStart : url.length);
-  const pathname = url.substring(pathStart, pathEnd);
-  return pathname || '/';
 }
 
 /**
@@ -664,6 +756,10 @@ export function getPathname(url) {
  * @returns {Promise<any>} 返回 JSON 数据或 null (被中断时)
  */
 export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
+  return observeProbeHttp(() => httpGetWithStreamCheckBody(url, options, checkCallback));
+}
+
+async function httpGetWithStreamCheckBody(url, options, checkCallback) {
   const { headers = {}, sniffLimit } = options;
   // 默认限制为 32KB
   const SNIFF_LIMIT = parseInt(sniffLimit || '32768', 10) || 32768;
@@ -679,11 +775,15 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
     const currentSource = sourceLogContext.getStore() || "system";
     log("info", `[${currentSource}] [流式请求] HTTP GET: ${url}`);
 
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: headers,
-      signal: controller.signal
-    });
+    // 公网目标复用统一校验与固定连接路径；内网/自建服务地址保持原跟随行为
+    const response = isPublicHttpUrl(url)
+      ? await fetchPublicTarget({ url, method: 'GET', headers, signal: controller.signal })
+      : await sendRequestRaw(url, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+        redirect: 'follow',
+      });
 
     if (!response.ok) {
       throw new Error(`HTTP error! status: ${response.status}`);
@@ -698,8 +798,8 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
       const text = await response.text();
       clearTimeout(timeoutId);
       if (checkCallback && !checkCallback(text.slice(0, SNIFF_LIMIT))) {
-          log("info", `[${currentSource}] [流式请求] 检测到无效数据(回退模式),丢弃结果`);
-          return null;
+        log("info", `[${currentSource}] [流式请求] 检测到无效数据(回退模式),丢弃结果`);
+        return null;
       }
       try { return JSON.parse(text); } catch { return text; }
     }
@@ -713,7 +813,7 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
     let stopChecking = false; // 标记是否停止检查
 
     // 流式读取循环
-    while(true) {
+    while (true) {
       const { done, value } = await reader.read();
 
       if (done) break;
@@ -724,7 +824,7 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
       // 1. 数据嗅探逻辑 (仅在前 SNIFF_LIMIT 范围内执行)
       if (!stopChecking && checkCallback) {
         // 累积文本
-        const chunkText = new TextDecoder("utf-8").decode(value, {stream: true});
+        const chunkText = new TextDecoder("utf-8").decode(value, { stream: true });
         checkBuffer += chunkText;
 
         // 执行回调检查
@@ -738,8 +838,8 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
 
         // 如果缓冲区超过限制
         if (receivedLength > SNIFF_LIMIT) {
-            stopChecking = true;
-            checkBuffer = null; // 释放缓冲区内存
+          stopChecking = true;
+          checkBuffer = null; // 释放缓冲区内存
         }
       }
 
@@ -753,7 +853,7 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
     // 2. 拼接完整数据
     let chunksAll = new Uint8Array(receivedLength);
     let position = 0;
-    for(let chunk of chunks) {
+    for (let chunk of chunks) {
       chunksAll.set(chunk, position);
       position += chunk.length;
     }
@@ -769,7 +869,7 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
     const currentSource = sourceLogContext.getStore() || "system";
     clearTimeout(timeoutId);
     if (error.name === 'AbortError') {
-       return null;
+      return null;
     }
     log("error", `[${currentSource}] [流式请求] 失败: ${error.message}`);
     return null;
@@ -778,3 +878,6 @@ export async function httpGetWithStreamCheck(url, options = {}, checkCallback) {
     cleanupSignal();
   }
 }
+
+// SSRF 防护实现独立于请求工具（Forward 构建的 http-util 镜像无法复用本文件的 Node 依赖），两边共用同一份
+export { isHttpUrl, isPublicHttpUrl } from './http-shared-ssrf.js';
